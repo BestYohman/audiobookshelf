@@ -7,7 +7,7 @@ export default (ctx) => {
 
   /** Three mp3 parts, 40 seconds each, no chapters of their own. */
   const mp3s = (dir, title, author) => {
-    for (let i = 1; i <= 3; i++) makeAudio(join(dir, `${title} - 0${i}.mp3`), 40, { kbps: 32, title, author, track: i })
+    for (let i = 1; i <= 3; i++) makeAudio(join(dir, `${title.replace(':', '')} - 0${i}.mp3`), 40, { kbps: 32, title, author, track: i })
   }
   const one = (after, book, { duration, chapters, at, tracks = 1 }) => {
     const p = []

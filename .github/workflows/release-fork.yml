@@ -18,7 +18,7 @@ env:
   # The original tray program and installer that windows/tray.patch belongs to
   TRAY_REPOSITORY: https://github.com/audiobookshelf/audiobookshelf-windows.git
   TRAY_COMMIT: 03b902f0ef8ca7120268161ca1aeb88931c435f5
-  ORIGINAL_VERSION: v2.39.0
+  ORIGINAL_VERSION: v2.39.0.1
 
 jobs:
   windows:

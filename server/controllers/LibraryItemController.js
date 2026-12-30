@@ -14,11 +14,13 @@ const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUti
 const LibraryItemScanner = require('../scanner/LibraryItemScanner')
 const AudioFileScanner = require('../scanner/AudioFileScanner')
 const Scanner = require('../scanner/Scanner')
+const ScanLogger = require('../scanner/ScanLogger')
 
 const RssFeedManager = require('../managers/RssFeedManager')
 const CacheManager = require('../managers/CacheManager')
 const CoverManager = require('../managers/CoverManager')
 const ShareManager = require('../managers/ShareManager')
+const BookUpgradeManager = require('../managers/BookUpgradeManager')
 
 /**
  * @typedef RequestUserObject
@@ -873,6 +875,71 @@ class LibraryItemController {
     res.json({
       result: Object.keys(ScanResult).find((key) => ScanResult[key] == result)
     })
+  }
+
+  /**
+   * GET: /api/items/:id/replacements?q=
+   * Books in the same library that could be another copy of a missing book
+   *
+   * @param {LibraryItemControllerRequest} req
+   * @param {Response} res
+   */
+  async getReplacements(req, res) {
+    if (!req.user.isAdminOrUp) {
+      Logger.error(`[LibraryItemController] Non-admin user "${req.user.username}" attempted to get replacements for library item`)
+      return res.sendStatus(403)
+    }
+    if (!req.libraryItem.isBook) {
+      return res.status(400).send('Only books can be replaced')
+    }
+
+    const query = typeof req.query.q === 'string' ? req.query.q : ''
+    res.json({
+      replacements: await BookUpgradeManager.findPossibleReplacements(req.libraryItem, query)
+    })
+  }
+
+  /**
+   * POST: /api/items/:id/replacement
+   * Give a missing book the files of another library item. The other item is removed, its files are not touched.
+   *
+   * @this {import('../routers/ApiRouter')}
+   *
+   * @param {LibraryItemControllerRequest} req
+   * @param {Response} res
+   */
+  async setReplacement(req, res) {
+    if (!req.user.isAdminOrUp) {
+      Logger.error(`[LibraryItemController] Non-admin user "${req.user.username}" attempted to replace library item`)
+      return res.sendStatus(403)
+    }
+
+    const replacementId = req.body?.libraryItemId
+    if (!replacementId || typeof replacementId !== 'string' || replacementId === req.libraryItem.id) {
+      return res.status(400).send('Invalid replacement')
+    }
+    // The next scan would find the old files again and add them as a new book
+    if (!req.libraryItem.isBook || !req.libraryItem.isMissing) {
+      return res.status(400).send('Only a missing book can be replaced')
+    }
+    const replacement = await Database.libraryItemModel.findByPk(replacementId, { attributes: ['id', 'libraryId', 'mediaType', 'isMissing'] })
+    if (!replacement || replacement.libraryId !== req.libraryItem.libraryId || !replacement.isBook || replacement.isMissing) {
+      return res.status(400).send('Invalid replacement')
+    }
+    if (BookUpgradeManager.isBeingPlayed(replacementId)) {
+      return res.status(409).send('The replacement is being played right now')
+    }
+
+    const scanLogger = new ScanLogger()
+    scanLogger.verbose = true
+    scanLogger.setData('libraryItem', req.libraryItem.relPath)
+    const libraryItem = await BookUpgradeManager.replace(req.libraryItem.id, replacementId, scanLogger)
+    if (!libraryItem) return res.status(400).send('Invalid replacement')
+
+    await LibraryItemScanner.finalizeAuthorsAndSeriesFromScan(libraryItem.libraryId, scanLogger)
+    await Database.resetLibraryIssuesFilterData(libraryItem.libraryId)
+    Logger.info(`[LibraryItemController] User "${req.user.username}" linked "${libraryItem.media.title}" to "${libraryItem.path}"`)
+    res.json(libraryItem.toOldJSONExpanded())
   }
 
   /**

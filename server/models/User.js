@@ -499,6 +499,22 @@ class User extends Model {
   }
 
   /**
+   * Load media progress and bookmarks again for a user that is kept in memory
+   *
+   * @param {string} userId
+   * @returns {Promise<User|null>} null if the user is not in memory
+   */
+  static async refreshCachedUserData(userId) {
+    const cachedUser = userCache.getById(userId)
+    if (!cachedUser) return null
+    const user = await this.findByPk(userId, { include: this.sequelize.models.mediaProgress })
+    if (!user) return null
+    cachedUser.set('bookmarks', user.bookmarks, { raw: true })
+    cachedUser.mediaProgresses = user.mediaProgresses
+    return cachedUser
+  }
+
+  /**
    * Initialize model
    * @param {import('../Database').sequelize} sequelize
    */

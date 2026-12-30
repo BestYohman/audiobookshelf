@@ -27,6 +27,15 @@
           </p>
         </ui-tooltip>
       </div>
+      <div v-if="isBookLibrary" class="flex items-center p-2 w-full md:w-1/2">
+        <ui-toggle-switch v-model="relinkReplacedBooks" size="sm" :label="$strings.LabelSettingsRelinkReplacedBooks" @input="formUpdated" />
+        <ui-tooltip :text="$strings.LabelSettingsRelinkReplacedBooksHelp">
+          <p class="pl-4 text-sm">
+            {{ $strings.LabelSettingsRelinkReplacedBooks }}
+            <span class="material-symbols icon-text text-sm">info</span>
+          </p>
+        </ui-tooltip>
+      </div>
       <div v-if="isBookLibrary" class="p-2 w-full md:w-1/2">
         <div class="flex items-center">
           <ui-toggle-switch v-model="skipMatchingMediaWithAsin" size="sm" @input="formUpdated" />
@@ -106,6 +115,7 @@ export default {
     return {
       useSquareBookCovers: false,
       enableWatcher: false,
+      relinkReplacedBooks: true,
       skipMatchingMediaWithAsin: false,
       skipMatchingMediaWithIsbn: false,
       audiobooksOnly: false,
@@ -164,6 +174,7 @@ export default {
         settings: {
           coverAspectRatio: this.useSquareBookCovers ? this.$constants.BookCoverAspectRatio.SQUARE : this.$constants.BookCoverAspectRatio.STANDARD,
           disableWatcher: !this.enableWatcher,
+          relinkReplacedBooks: !!this.relinkReplacedBooks,
           skipMatchingMediaWithAsin: !!this.skipMatchingMediaWithAsin,
           skipMatchingMediaWithIsbn: !!this.skipMatchingMediaWithIsbn,
           audiobooksOnly: !!this.audiobooksOnly,
@@ -182,6 +193,7 @@ export default {
     init() {
       this.useSquareBookCovers = this.librarySettings.coverAspectRatio === this.$constants.BookCoverAspectRatio.SQUARE
       this.enableWatcher = !this.librarySettings.disableWatcher
+      this.relinkReplacedBooks = this.librarySettings.relinkReplacedBooks !== false
       this.skipMatchingMediaWithAsin = !!this.librarySettings.skipMatchingMediaWithAsin
       this.skipMatchingMediaWithIsbn = !!this.librarySettings.skipMatchingMediaWithIsbn
       this.audiobooksOnly = !!this.librarySettings.audiobooksOnly

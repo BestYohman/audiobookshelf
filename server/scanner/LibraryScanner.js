@@ -10,8 +10,10 @@ const scanUtils = require('../utils/scandir')
 const { LogLevel, ScanResult } = require('../utils/constants')
 const libraryFilters = require('../utils/queries/libraryFilters')
 const TaskManager = require('../managers/TaskManager')
+const BookUpgradeManager = require('../managers/BookUpgradeManager')
 const LibraryItemScanner = require('./LibraryItemScanner')
 const LibraryScan = require('./LibraryScan')
+const ScanLogger = require('./ScanLogger')
 const LibraryItemScanData = require('./LibraryItemScanData')
 const Task = require('../objects/Task')
 
@@ -167,6 +169,8 @@ class LibraryScanner {
 
     if (this.shouldCancelScan(libraryScan)) return true
 
+    const folderDevices = await getFolderDevices(libraryScan.libraryFolders)
+
     const libraryItemIdsMissing = []
     let libraryItemsUpdated = []
     for (const existingLibraryItem of existingLibraryItems) {
@@ -175,7 +179,9 @@ class LibraryScanner {
       let libraryItemData = libraryItemDataFound.find((lid) => lid.path === existingLibraryItem.path)
       if (!libraryItemData) {
         // Fallback to finding matching library item with matching inode value
-        libraryItemData = libraryItemDataFound.find((lid) => ItemToItemInoMatch(lid, existingLibraryItem) || ItemToFileInoMatch(lid, existingLibraryItem) || ItemToFileInoMatch(existingLibraryItem, lid))
+        // Inode values are only unique on one drive, so another drive can have a different book with the same value
+        const isOnSameDevice = (lid) => lid.libraryFolderId === existingLibraryItem.libraryFolderId || (folderDevices.has(lid.libraryFolderId) && folderDevices.get(lid.libraryFolderId) === folderDevices.get(existingLibraryItem.libraryFolderId))
+        libraryItemData = libraryItemDataFound.find((lid) => isOnSameDevice(lid) && (ItemToItemInoMatch(lid, existingLibraryItem) || ItemToFileInoMatch(lid, existingLibraryItem) || ItemToFileInoMatch(existingLibraryItem, lid)))
         if (libraryItemData) {
           libraryScan.addLog(LogLevel.INFO, `Library item with path "${existingLibraryItem.path}" was not found, but library item inode "${existingLibraryItem.ino}" was found at path "${libraryItemData.path}"`)
         }
@@ -286,6 +292,9 @@ class LibraryScanner {
       }
     }
 
+    // Books that went missing may have come back as a new item, in another folder
+    libraryScan.resultsUpdated += await BookUpgradeManager.relinkMissingBooks(libraryScan.library, libraryScan)
+
     // Author book count updates and empty authors/series cleanup after all items are processed
     await LibraryItemScanner.finalizeAuthorsAndSeriesFromScan(libraryScan.libraryId, libraryScan)
 
@@ -388,6 +397,32 @@ class LibraryScanner {
     }
     this.scanningFilesChanged = true
 
+    try {
+      await this.scanFileUpdates(fileUpdates, pendingTask)
+    } catch (error) {
+      // Without this one bad file would stop all later changes from being noticed until the server is restarted
+      Logger.error(`[LibraryScanner] Failed to scan file changes`, error)
+      const taskFailedString = {
+        text: 'Failed',
+        key: 'MessageTaskFailed'
+      }
+      pendingTask.setFailed(taskFailedString)
+      TaskManager.taskFinished(pendingTask)
+    }
+
+    this.scanningFilesChanged = false
+
+    if (this.pendingFileUpdatesToScan.length) {
+      Logger.debug(`[LibraryScanner] File updates finished scanning with more updates in queue (${this.pendingFileUpdatesToScan.length})`)
+      this.scanFilesChanged(...this.pendingFileUpdatesToScan.shift())
+    }
+  }
+
+  /**
+   * @param {import('../Watcher').PendingFileUpdate[]} fileUpdates
+   * @param {Task} pendingTask
+   */
+  async scanFileUpdates(fileUpdates, pendingTask) {
     const results = {
       added: 0,
       updated: 0,
@@ -396,6 +431,8 @@ class LibraryScanner {
 
     // files grouped by folder
     const folderGroups = this.getFileUpdatesGrouped(fileUpdates)
+    /** @type {Map<string, import('../models/Library')>} */
+    const librariesScanned = new Map()
 
     for (const folderId in folderGroups) {
       const libraryId = folderGroups[folderId].libraryId
@@ -422,6 +459,7 @@ class LibraryScanner {
         continue
       }
       const folderScanResults = await this.scanFolderUpdates(library, folder, fileUpdateGroup)
+      librariesScanned.set(library.id, library)
       Logger.debug(`[LibraryScanner] Folder scan results`, folderScanResults)
 
       // Tally results to share with client
@@ -445,6 +483,18 @@ class LibraryScanner {
       }
     }
 
+    // Books that went missing may have come back as a new item, in another folder
+    for (const library of librariesScanned.values()) {
+      const scanLogger = new ScanLogger()
+      scanLogger.verbose = true
+      scanLogger.setData('library', library.name)
+      const numRelinked = await BookUpgradeManager.relinkMissingBooks(library, scanLogger)
+      if (!numRelinked) continue
+      await LibraryItemScanner.finalizeAuthorsAndSeriesFromScan(library.id, scanLogger)
+      results.updated += numRelinked
+      results.added = Math.max(0, results.added - numRelinked)
+    }
+
     // Complete task and send results to client
     const resultStrs = []
     if (results.added) resultStrs.push(`${results.added} added`)
@@ -460,13 +510,6 @@ class LibraryScanner {
     }
     pendingTask.setFinished(null, true)
     TaskManager.taskFinished(pendingTask)
-
-    this.scanningFilesChanged = false
-
-    if (this.pendingFileUpdatesToScan.length) {
-      Logger.debug(`[LibraryScanner] File updates finished scanning with more updates in queue (${this.pendingFileUpdatesToScan.length})`)
-      this.scanFilesChanged(...this.pendingFileUpdatesToScan.shift())
-    }
   }
 
   /**
@@ -576,7 +619,8 @@ class LibraryScanner {
       let updatedLibraryItemDetails = {}
       if (!existingLibraryItem) {
         const isSingleMedia = isSingleMediaFile(fileUpdateGroup, itemDir)
-        existingLibraryItem = (await findLibraryItemByItemToItemInoMatch(library.id, fullPath)) || (await findLibraryItemByItemToFileInoMatch(library.id, fullPath, isSingleMedia)) || (await findLibraryItemByFileToItemInoMatch(library.id, fullPath, isSingleMedia, fileUpdateGroup[itemDir]))
+        const folderIds = await getFolderIdsOnSameDevice(library.id, folder.id)
+        existingLibraryItem = (await findLibraryItemByItemToItemInoMatch(library.id, folderIds, fullPath)) || (await findLibraryItemByItemToFileInoMatch(library.id, folderIds, fullPath, isSingleMedia)) || (await findLibraryItemByFileToItemInoMatch(library.id, folderIds, fullPath, isSingleMedia, fileUpdateGroup[itemDir]))
         if (existingLibraryItem) {
           // Update library item paths for scan
           existingLibraryItem.path = fullPath
@@ -681,18 +725,46 @@ function isSingleMediaFile(fileUpdateGroup, itemDir) {
   return itemDir === fileUpdateGroup[itemDir]
 }
 
-async function findLibraryItemByItemToItemInoMatch(libraryId, fullPath) {
+/**
+ * Get the drive that each library folder is on
+ *
+ * @param {import('../models/LibraryFolder')[]} libraryFolders
+ * @returns {Promise<Map<string, string>>} folders that can not be read are left out
+ */
+async function getFolderDevices(libraryFolders) {
+  const devices = new Map()
+  for (const folder of libraryFolders) {
+    const stat = await fs.stat(folder.path, { bigint: true }).catch(() => null)
+    if (stat) devices.set(folder.id, String(stat.dev))
+  }
+  return devices
+}
+
+/**
+ * Inode values can only be compared between folders that are on the same drive
+ *
+ * @param {string} libraryId
+ * @param {string} folderId
+ * @returns {Promise<string[]>}
+ */
+async function getFolderIdsOnSameDevice(libraryId, folderId) {
+  const devices = await getFolderDevices(await Database.libraryFolderModel.findAll({ where: { libraryId } }))
+  return [folderId, ...[...devices.keys()].filter((id) => id !== folderId && devices.get(id) === devices.get(folderId))]
+}
+
+async function findLibraryItemByItemToItemInoMatch(libraryId, folderIds, fullPath) {
   const ino = await fileUtils.getIno(fullPath)
   if (!ino) return null
   const existingLibraryItem = await Database.libraryItemModel.findOneExpanded({
     libraryId: libraryId,
+    libraryFolderId: folderIds,
     ino: ino
   })
   if (existingLibraryItem) Logger.debug(`[LibraryScanner] Found library item with matching inode "${ino}" at path "${existingLibraryItem.path}"`)
   return existingLibraryItem
 }
 
-async function findLibraryItemByItemToFileInoMatch(libraryId, fullPath, isSingleMedia) {
+async function findLibraryItemByItemToFileInoMatch(libraryId, folderIds, fullPath, isSingleMedia) {
   if (!isSingleMedia) return null
   // check if it was moved from another folder by comparing the ino to the library files
   const ino = await fileUtils.getIno(fullPath)
@@ -700,7 +772,8 @@ async function findLibraryItemByItemToFileInoMatch(libraryId, fullPath, isSingle
   const existingLibraryItem = await Database.libraryItemModel.findOneExpanded(
     [
       {
-        libraryId: libraryId
+        libraryId: libraryId,
+        libraryFolderId: folderIds
       },
       sequelize.where(sequelize.literal('(SELECT count(*) FROM json_each(libraryFiles) WHERE json_valid(json_each.value) AND json_each.value->>"$.ino" = :inode)'), {
         [sequelize.Op.gt]: 0
@@ -714,7 +787,7 @@ async function findLibraryItemByItemToFileInoMatch(libraryId, fullPath, isSingle
   return existingLibraryItem
 }
 
-async function findLibraryItemByFileToItemInoMatch(libraryId, fullPath, isSingleMedia, itemFiles) {
+async function findLibraryItemByFileToItemInoMatch(libraryId, folderIds, fullPath, isSingleMedia, itemFiles) {
   if (isSingleMedia) return null
   // check if it was moved from the root folder by comparing the ino to the ino of the scanned files
   let itemFileInos = []
@@ -725,6 +798,7 @@ async function findLibraryItemByFileToItemInoMatch(libraryId, fullPath, isSingle
   if (!itemFileInos.length) return null
   const existingLibraryItem = await Database.libraryItemModel.findOneExpanded({
     libraryId: libraryId,
+    libraryFolderId: folderIds,
     ino: {
       [sequelize.Op.in]: itemFileInos
     }

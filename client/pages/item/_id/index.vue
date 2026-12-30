@@ -91,6 +91,8 @@
               {{ isMissing ? $strings.LabelMissing : $strings.LabelIncomplete }}
             </ui-btn>
 
+            <ui-btn v-if="isMissing && isBook && userIsAdminOrUp" :padding-x="4" small class="flex items-center h-9 mr-2" @click="showReplacementModal = true">{{ $strings.ButtonFindReplacement }}</ui-btn>
+
             <ui-btn v-if="showReadButton" color="bg-info" :padding-x="4" small class="flex items-center h-9 mr-2" @click="openEbook">
               <span class="material-symbols text-2xl -ml-2 pr-2 text-white" aria-hidden="true">auto_stories</span>
               {{ $strings.ButtonRead }}
@@ -142,6 +144,7 @@
     </div>
 
     <modals-podcast-episode-feed v-model="showPodcastEpisodeFeed" :library-item="libraryItem" :episodes="podcastFeedEpisodes" :download-queue="episodeDownloadsQueued" :episodes-downloading="episodesDownloading" />
+    <modals-item-replacement-modal v-if="isBook && userIsAdminOrUp" v-model="showReplacementModal" :library-item="libraryItem" />
     <modals-bookmarks-modal v-model="showBookmarksModal" :bookmarks="bookmarks" :playback-rate="1" :library-item-id="libraryItemId" hide-create @select="selectBookmark" />
   </div>
 </template>
@@ -181,6 +184,7 @@ export default {
       episodesDownloading: [],
       episodeDownloadsQueued: [],
       showBookmarksModal: false,
+      showReplacementModal: false,
       isDescriptionClamped: false,
       showFullDescription: false
     }

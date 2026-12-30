@@ -9,7 +9,7 @@
       <template v-for="release in releasesToShow">
         <div :key="release.name">
           <p class="text-xl font-bold pb-4">
-            Changelog <a :href="`https://github.com/advplyr/audiobookshelf/releases/tag/${release.name}`" target="_blank" class="hover:underline">{{ release.name }}</a> ({{ $formatDate(release.pubdate, dateFormat) }})
+            Changelog <a :href="`https://github.com/BestYohman/audiobookshelf/releases/tag/${release.name}`" target="_blank" class="hover:underline">{{ release.name }}</a> ({{ $formatDate(release.pubdate, dateFormat) }})
           </p>
           <div class="custom-text" v-html="getChangelog(release)" />
         </div>

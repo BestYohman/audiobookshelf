@@ -20,6 +20,8 @@ const LibraryFile = require('../objects/files/LibraryFile')
 
 const RssFeedManager = require('../managers/RssFeedManager')
 const CoverManager = require('../managers/CoverManager')
+const BookUpgradeManager = require('../managers/BookUpgradeManager')
+const { chooseChapters, isSecondCopy } = require('../utils/bookUpgrade')
 
 const LibraryScan = require('./LibraryScan')
 const OpfFileScanner = require('./OpfFileScanner')
@@ -83,7 +85,19 @@ class BookScanner {
     })
 
     let hasMediaChanges = libraryItemData.hasAudioFileChanges || libraryItemData.audioLibraryFiles.length !== media.audioFiles.length
+    const hasAudioChanges = hasMediaChanges
+    // True if the book has another copy of the audio now, and not just more of it
+    let isAudioReplaced = false
+    // Chapters that were made from the audio files can be made again when files are added
+    let areChaptersFromAudio = false
     if (hasMediaChanges) {
+      if (media.includedAudioFiles.length) {
+        const chaptersBefore = AudioFileScanner.getBookChaptersFromAudioFiles(media.title, media.includedAudioFiles, libraryScan)
+        areChaptersFromAudio = chaptersBefore.length === (media.chapters?.length || 0) && chaptersBefore.every((c, i) => c.title === media.chapters[i].title && Math.abs(c.start - media.chapters[i].start) < 1)
+      }
+      isAudioReplaced = libraryItemData.audioLibraryFilesRemoved.length > 0 || libraryItemData.audioLibraryFilesModified.length > 0 || !media.audioFiles.length
+      const audioFilePathsBefore = media.audioFiles.map((af) => af.metadata.path)
+
       // Filter out audio files that were removed
       media.audioFiles = media.audioFiles.filter((af) => !libraryItemData.checkAudioFileRemoved(af))
 
@@ -136,8 +150,20 @@ class BookScanner {
 
       media.audioFiles = AudioFileScanner.runSmartTrackOrder(existingLibraryItem.relPath, media.audioFiles)
 
+      // Both copies can be in the folder during an upgrade. Play the new one.
+      const audioFilesBefore = media.includedAudioFiles.filter((af) => audioFilePathsBefore.includes(af.metadata.path))
+      const audioFilesAdded = media.includedAudioFiles.filter((af) => !audioFilePathsBefore.includes(af.metadata.path))
+      if (isSecondCopy(audioFilesBefore, audioFilesAdded)) {
+        libraryScan.addLog(LogLevel.INFO, `Book "${media.title}" has a second copy in ${audioFilesAdded.length} new file(s). Excluding the ${audioFilesBefore.length} file(s) of the old copy`)
+        audioFilesBefore.forEach((af) => (af.exclude = true))
+        isAudioReplaced = true
+      } else if (media.audioFiles.length && !media.includedAudioFiles.length) {
+        // The copy that was playing is gone, so use what is left
+        media.audioFiles.forEach((af) => (af.exclude = false))
+      }
+
       media.duration = 0
-      media.audioFiles.forEach((af) => {
+      media.includedAudioFiles.forEach((af) => {
         if (!isNaN(af.duration)) {
           media.duration += af.duration
         }
@@ -209,6 +235,16 @@ class BookScanner {
     const ebookFileScanData = await parseEbookMetadata.parse(media.ebookFile)
 
     const bookMetadata = await this.getBookMetadataFromScanData(media.audioFiles, ebookFileScanData, libraryItemData, libraryScan, librarySettings, existingLibraryItem.id)
+    if (hasAudioChanges && (isAudioReplaced || areChaptersFromAudio) && media.includedAudioFiles.length) {
+      // Saved chapters belong to the old copy
+      const audioChapters = AudioFileScanner.getBookChaptersFromAudioFiles(bookMetadata.title, media.includedAudioFiles, libraryScan)
+      bookMetadata.chapters = areChaptersFromAudio && audioChapters.length ? audioChapters : chooseChapters(media.chapters, audioChapters, media.duration)
+      if (!bookMetadata.chapters.length && media.chapters?.length) {
+        libraryScan.addLog(LogLevel.INFO, `Removing chapters of book "${media.title}" because they do not fit the new audio`)
+        media.chapters = []
+        media.changed('chapters', true)
+      }
+    }
     let authorsUpdated = false
     const bookAuthorsRemoved = []
     let seriesUpdated = false
@@ -425,6 +461,7 @@ class BookScanner {
     // Save Book changes to db
     if (hasMediaChanges) {
       await media.save()
+      if (hasAudioChanges) await BookUpgradeManager.updateProgressForBook(media.id, media.duration)
       await this.saveMetadataFile(existingLibraryItem, libraryScan)
       libraryItemUpdated = global.ServerSettings.storeMetadataWithItem && !existingLibraryItem.isFile
     }

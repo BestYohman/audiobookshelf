@@ -25,9 +25,12 @@ function parseSemver(ver) {
   return null
 }
 
+// Only this fork's own releases. An original release would remove the changes made here.
+const RELEASES_REPO = 'BestYohman/audiobookshelf'
+
 function getReleases() {
   return axios
-    .get(`https://api.github.com/repos/advplyr/audiobookshelf/releases`)
+    .get(`https://api.github.com/repos/${RELEASES_REPO}/releases`)
     .then((res) => {
       return res.data
         .map((release) => {
@@ -78,7 +81,7 @@ export async function checkForUpdate() {
   return {
     hasUpdate: latestVersion.total > currentVersion.total,
     latestVersion: latestVersion.version,
-    githubTagUrl: `https://github.com/advplyr/audiobookshelf/releases/tag/v${latestVersion.version}`,
+    githubTagUrl: `https://github.com/${RELEASES_REPO}/releases/tag/v${latestVersion.version}`,
     currentVersion: currentVersion.version,
     releasesToShow
   }

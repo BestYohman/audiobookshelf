@@ -6,6 +6,7 @@ const Task = require('./objects/Task')
 const TaskManager = require('./managers/TaskManager')
 
 const { filePathToPOSIX, isSameOrSubPath, getFileMTimeMs, shouldIgnoreFile } = require('./utils/fileUtils')
+const globals = require('./utils/globals')
 
 /**
  * @typedef PendingFileUpdate
@@ -74,7 +75,7 @@ class FolderWatcher extends EventEmitter {
         this.onFileAdded(library.id, filePathToPOSIX(path))
       })
       .on('change', (path) => {
-        // This is triggered from metadata changes, not what we want
+        this.onFileChanged(library.id, filePathToPOSIX(path))
       })
       .on('unlink', (path) => {
         this.onFileRemoved(library.id, filePathToPOSIX(path))
@@ -191,6 +192,30 @@ class FolderWatcher extends EventEmitter {
     }
     Logger.debug('[Watcher] File Added', path)
     if (!this.addFileUpdate(libraryId, path, 'added')) {
+      return
+    }
+
+    if (!this.filesBeingAdded.has(path)) {
+      this.filesBeingAdded.add(path)
+      this.waitForFileToAdd(path)
+    }
+  }
+
+  /**
+   * Watcher detected file changed
+   * Only audio files matter here: a better copy with the same name overwrites the old one.
+   * Covers and metadata files are also written by the server itself.
+   *
+   * @param {string} libraryId
+   * @param {string} path
+   */
+  onFileChanged(libraryId, path) {
+    const ext = path.split('/').pop().split('.').pop().toLowerCase()
+    if (!globals.SupportedAudioTypes.includes(ext) || this.checkShouldIgnorePath(path)) {
+      return
+    }
+    Logger.debug('[Watcher] File Changed', path)
+    if (!this.addFileUpdate(libraryId, path, 'changed')) {
       return
     }
 

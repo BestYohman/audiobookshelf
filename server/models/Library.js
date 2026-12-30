@@ -5,6 +5,7 @@ const Logger = require('../Logger')
  * @typedef LibrarySettingsObject
  * @property {number} coverAspectRatio BookCoverAspectRatio
  * @property {boolean} disableWatcher
+ * @property {boolean} relinkReplacedBooks Keep a book's library item when its files are replaced by another copy
  * @property {boolean} skipMatchingMediaWithAsin
  * @property {boolean} skipMatchingMediaWithIsbn
  * @property {string} autoScanCronExpression
@@ -68,6 +69,7 @@ class Library extends Model {
         coverAspectRatio: 1, // Square
         disableWatcher: false,
         autoScanCronExpression: null,
+        relinkReplacedBooks: true,
         skipMatchingMediaWithAsin: false,
         skipMatchingMediaWithIsbn: false,
         audiobooksOnly: false,

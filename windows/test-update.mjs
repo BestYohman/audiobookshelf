@@ -12,7 +12,7 @@ const [originalInstaller, forkInstaller, forkVersion] = process.argv.slice(2).ma
 const KEY = 'HKCU\\Software\\Audiobookshelf'
 const UNINSTALL = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
 const PORT = '13555'
-const work = fs.mkdtempSync(path.join(os.tmpdir(), 'abs-update-'))
+const work = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'abs-update-')))
 const dataDir = path.join(work, 'my data folder')
 const booksDir = path.join(work, 'Audio Books')
 const base = `http://127.0.0.1:${PORT}/audiobookshelf`
@@ -85,6 +85,8 @@ const books = async () => (await api('GET', `/api/libraries/${library.id}/items?
 try {
   setReg('DataDir', 'REG_SZ', dataDir)
   setReg('ServerPort', 'REG_SZ', PORT)
+  // The first start would set the default port
+  setReg('SettingsMigrated', 'REG_DWORD', '1')
   fs.mkdirSync(dataDir)
   makeBook('First Book', 'First Book', 120, 32)
   makeBook('Second Book', 'Second Book', 120, 32)

@@ -52,6 +52,7 @@ jobs:
         run: npm ci
 
       - name: Run server tests
+        if: ${{ !contains(github.event.head_commit.message, '[installer only]') }}
         run: |
           curl -fsSL -o ../nusqlite3.zip https://github.com/mikiher/nunicode-sqlite/releases/download/v1.2/libnusqlite3-win-x64.zip
           7z x -y -o../nusqlite3 ../nusqlite3.zip > /dev/null
@@ -62,6 +63,7 @@ jobs:
         run: npm run build-win-no-compress
 
       - name: Replace books on two drives
+        if: ${{ !contains(github.event.head_commit.message, '[installer only]') }}
         timeout-minutes: 15
         env:
           SERVER_EXE: dist/win/audiobookshelf.exe
@@ -104,7 +106,7 @@ jobs:
 
   release:
     needs: windows
-    if: contains(github.event.head_commit.message, '[release]')
+    if: contains(github.event.head_commit.message, '[release]') && !contains(github.event.head_commit.message, '[installer only]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

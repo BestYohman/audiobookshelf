@@ -54,7 +54,7 @@ jobs:
       - name: Run server tests
         run: |
           curl -fsSL -o ../nusqlite3.zip https://github.com/mikiher/nunicode-sqlite/releases/download/v1.2/libnusqlite3-win-x64.zip
-          unzip -o -q ../nusqlite3.zip -d ../nusqlite3
+          7z x -y -o../nusqlite3 ../nusqlite3.zip > /dev/null
           export NUSQLITE3_PATH="$(cygpath -m "$PWD/../nusqlite3/libnusqlite3.dll")"
           npm test
 

@@ -3,3 +3,4 @@
 
 # Declare files that will always have CRLF line endings on checkout.
 .devcontainer/post-create.sh text eol=lf
+windows/tray.patch -text

@@ -1,7 +1,7 @@
 name: Build and Release
 
-# Builds the Windows program and the Docker image of this fork.
-# A push only builds and tests. Put [release] in the commit message, or run it by hand, to publish.
+# Builds and tests the Windows installer of this fork.
+# A push only builds and tests. Put [release] in the commit message to publish it as well.
 on:
   workflow_dispatch:
   push:
@@ -9,90 +9,109 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 concurrency:
-  group: release-fork
+  group: release-fork-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  # The original tray program and installer that windows/tray.patch belongs to
+  TRAY_REPOSITORY: https://github.com/audiobookshelf/audiobookshelf-windows.git
+  TRAY_COMMIT: 03b902f0ef8ca7120268161ca1aeb88931c435f5
+  ORIGINAL_VERSION: v2.39.0
 
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 75
     outputs:
       version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: audiobookshelf
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: audiobookshelf
 
       - uses: actions/setup-node@v4
         with:
-          node-version-file: '.nvmrc'
+          node-version-file: audiobookshelf/.nvmrc
 
       - name: Read version
         id: version
-        shell: bash
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
-      - name: Install ffmpeg
-        run: choco install ffmpeg -y --no-progress
+      - name: Install tools
+        run: |
+          choco install ffmpeg innosetup -y --no-progress
+          npm install -g @yao-pkg/pkg
 
       - name: Install dependencies
-        shell: bash
-        run: npm ci && npm install -g @yao-pkg/pkg
+        run: npm ci
 
       - name: Run server tests
         run: npm test
 
-      - name: Build Windows program
-        run: npm run build-win
+      - name: Build server
+        run: npm run build-win-no-compress
 
       - name: Replace books on two drives
-        shell: bash
+        timeout-minutes: 15
         env:
           SERVER_EXE: dist/win/audiobookshelf.exe
           SECOND_DRIVE: 'D:/'
         run: node scripts/upgrade-test/run.mjs
 
+      - name: Get tray program
+        working-directory: .
+        run: |
+          git clone -q -c core.autocrlf=false -c core.eol=lf "$TRAY_REPOSITORY" audiobookshelf-windows
+          cd audiobookshelf-windows
+          git -c advice.detachedHead=false checkout -q "$TRAY_COMMIT"
+          git apply --verbose ../audiobookshelf/windows/tray.patch
+
+      - name: Build tray program
+        working-directory: audiobookshelf-windows
+        run: dotnet build -c Release
+
+      - name: Build installer
+        working-directory: audiobookshelf-windows
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DMyAppVersion=v${{ steps.version.outputs.version }}" Setup\Installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item Setup\Output\AudiobookshelfInstaller.exe "..\AudiobookshelfInstaller.v${{ steps.version.outputs.version }}.exe"
+
+      - name: Install it over the original
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$ORIGINAL_VERSION" --repo audiobookshelf/audiobookshelf-windows --pattern '*.exe' --output ../original.exe
+          node windows/test-update.mjs ../original.exe "../AudiobookshelfInstaller.v${{ steps.version.outputs.version }}.exe" "${{ steps.version.outputs.version }}"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: audiobookshelf-windows
-          path: dist/win/audiobookshelf.exe
+          name: installer
+          path: AudiobookshelfInstaller.*.exe
 
   release:
     needs: windows
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]')
+    if: contains(github.event.head_commit.message, '[release]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: audiobookshelf-windows
+          name: installer
           path: out
-
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Image name
-        id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ steps.image.outputs.name }}:latest
-            ${{ steps.image.outputs.name }}:${{ needs.windows.outputs.version }}
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.windows.outputs.version }}
-        run: gh release create "v$VERSION" out/audiobookshelf.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
+        run: gh release create "v$VERSION" out/*.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file windows/release-notes.md

@@ -305,7 +305,7 @@ class BookUpgradeManager {
       scanLogger.seriesRemovedFromBooks.push(...otherSeriesIds)
     }
 
-    SocketAuthority.emitter('item_removed', { id: other.id, libraryId: other.libraryId })
+    SocketAuthority.libraryEmitter('item_removed', { id: other.id, libraryId: other.libraryId }, other.libraryId)
     SocketAuthority.libraryItemEmitter('item_updated', updatedItem)
     await this.refreshUsers(userIds)
     return updatedItem

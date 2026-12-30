@@ -1,0 +1,98 @@
+name: Build and Release
+
+# Builds the Windows program and the Docker image of this fork.
+# A push only builds and tests. Put [release] in the commit message, or run it by hand, to publish.
+on:
+  workflow_dispatch:
+  push:
+    branches: [book-upgrades]
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-fork
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Install ffmpeg
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Install dependencies
+        shell: bash
+        run: npm ci && npm install -g @yao-pkg/pkg
+
+      - name: Run server tests
+        run: npm test
+
+      - name: Build Windows program
+        run: npm run build-win
+
+      - name: Replace books on two drives
+        shell: bash
+        env:
+          SERVER_EXE: dist/win/audiobookshelf.exe
+          SECOND_DRIVE: 'D:/'
+        run: node scripts/upgrade-test/run.mjs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audiobookshelf-windows
+          path: dist/win/audiobookshelf.exe
+
+  release:
+    needs: windows
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: audiobookshelf-windows
+          path: out
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:${{ needs.windows.outputs.version }}
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
+        run: gh release create "v$VERSION" out/audiobookshelf.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes

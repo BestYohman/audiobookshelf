@@ -127,7 +127,7 @@ class BookUpgradeManager {
     const missingItems = await Database.libraryItemModel.findAllExpandedWhere({ libraryId: library.id, mediaType: 'book', isMissing: true })
     if (!missingItems.length) return 0
 
-    // The oldest entry of a book is the one other apps know, so it goes first and takes the files
+    // The oldest entry of a book is the one that other apps know, so that one always stays
     missingItems.sort((a, b) => a.createdAt - b.createdAt)
 
     const reachableFolders = new Map()
@@ -165,7 +165,7 @@ class BookUpgradeManager {
 
       try {
         const oldPath = missingItem.path
-        const updatedItem = await this.replace(missingItem.id, book.libraryItemId, scanLogger)
+        const updatedItem = await this.replace(missingItem.id, book.libraryItemId, scanLogger, true)
         if (!updatedItem) continue
         scanLogger.addLog(LogLevel.INFO, `Book "${identity.title}" was replaced (${reason}): "${oldPath}" => "${updatedItem.path}"`)
 
@@ -215,15 +215,16 @@ class BookUpgradeManager {
   }
 
   /**
-   * Give a missing book the files of another library item, and remove that other item
+   * Make one library item out of a missing book and the item that has its new files
    *
-   * @param {string} missingItemId the item that stays
+   * @param {string} missingItemId
    * @param {string} replacementItemId the item that has the files
    * @param {import('../scanner/LibraryScan')|import('../scanner/ScanLogger')} [scanLogger]
+   * @param {boolean} [keepOldest] keep the item that was added first. Otherwise the missing item stays
    * @returns {Promise<LibraryItemExpanded|null>} the item that stayed
    */
-  replace(missingItemId, replacementItemId, scanLogger = null) {
-    const result = this.lastReplace.then(() => this.runReplace(missingItemId, replacementItemId, scanLogger))
+  replace(missingItemId, replacementItemId, scanLogger = null, keepOldest = false) {
+    const result = this.lastReplace.then(() => this.runReplace(missingItemId, replacementItemId, scanLogger, keepOldest))
     this.lastReplace = result.catch(() => {})
     return result
   }
@@ -232,13 +233,19 @@ class BookUpgradeManager {
    * @param {string} missingItemId
    * @param {string} replacementItemId
    * @param {import('../scanner/LibraryScan')|import('../scanner/ScanLogger')} [scanLogger]
+   * @param {boolean} [keepOldest]
    * @returns {Promise<LibraryItemExpanded|null>}
    */
-  async runReplace(missingItemId, replacementItemId, scanLogger) {
-    const item = await Database.libraryItemModel.getExpandedById(missingItemId)
-    const other = await Database.libraryItemModel.getExpandedById(replacementItemId)
-    if (!item || !other || item.id === other.id || !item.isBook || !other.isBook || item.libraryId !== other.libraryId) return null
-    if (!item.isMissing || other.isMissing) return null
+  async runReplace(missingItemId, replacementItemId, scanLogger, keepOldest) {
+    const missingItem = await Database.libraryItemModel.getExpandedById(missingItemId)
+    const replacement = await Database.libraryItemModel.getExpandedById(replacementItemId)
+    if (!missingItem || !replacement || missingItem.id === replacement.id || !missingItem.isBook || !replacement.isBook || missingItem.libraryId !== replacement.libraryId) return null
+    if (!missingItem.isMissing || replacement.isMissing) return null
+
+    // `item` stays and `other` is removed
+    const keepReplacement = keepOldest && replacement.createdAt < missingItem.createdAt
+    const item = keepReplacement ? replacement : missingItem
+    const other = keepReplacement ? missingItem : replacement
 
     const book = item.media
     const otherBook = other.media
@@ -249,21 +256,22 @@ class BookUpgradeManager {
     const transaction = await Database.sequelize.transaction()
     let userIds = []
     try {
-      userIds = await this.moveUserData(item, other, transaction)
+      userIds = await this.moveUserData(item, other, replacement.media.duration, transaction)
 
       for (const key of ['libraryFolderId', 'ino', 'path', 'relPath', 'isFile', 'mtime', 'ctime', 'birthtime', 'size', 'libraryFiles', 'lastScan', 'lastScanVersion']) {
-        item[key] = other[key]
+        item[key] = replacement[key]
       }
       item.isMissing = false
       item.isInvalid = false
       item.changed('libraryFiles', true)
       await item.save({ transaction })
 
-      const chapters = chooseChapters(book.chapters, otherBook.chapters, otherBook.duration)
-      book.audioFiles = otherBook.audioFiles
-      book.ebookFile = otherBook.ebookFile
-      book.duration = otherBook.duration
-      book.chapters = chapters
+      if (!keepReplacement) {
+        book.chapters = chooseChapters(book.chapters, otherBook.chapters, otherBook.duration)
+        book.audioFiles = otherBook.audioFiles
+        book.ebookFile = otherBook.ebookFile
+        book.duration = otherBook.duration
+      }
       book.coverPath = coverPath
       // Details that were matched or edited stay. Only what was empty is filled in.
       for (const key of ['subtitle', 'publishedYear', 'publishedDate', 'publisher', 'description', 'isbn', 'asin', 'language']) {
@@ -337,13 +345,13 @@ class BookUpgradeManager {
    *
    * @param {LibraryItemExpanded} item the book that stays
    * @param {LibraryItemExpanded} other the book that will be removed
+   * @param {number} newDuration length of the audio that the book has from now on
    * @param {import('sequelize').Transaction} transaction
    * @returns {Promise<string[]>} ids of the users that were changed
    */
-  async moveUserData(item, other, transaction) {
+  async moveUserData(item, other, newDuration, transaction) {
     const bookId = item.media.id
     const otherBookId = other.media.id
-    const newDuration = other.media.duration
     const userIds = new Set()
 
     // Listening positions
@@ -362,12 +370,14 @@ class BookUpgradeManager {
         itemProgress.splice(index, 1)
         await progressModel.destroy({ where: { id: mine.id }, individualHooks: false, hooks: false, transaction })
       }
-      const values = { mediaItemId: bookId, extraData: { ...theirs.extraData, libraryItemId: item.id } }
+      theirs.extraData = { ...theirs.extraData, libraryItemId: item.id }
+      const values = { mediaItemId: bookId, extraData: theirs.extraData }
       if (mine && !theirs.ebookLocation && mine.ebookLocation) {
         values.ebookLocation = mine.ebookLocation
         values.ebookProgress = mine.ebookProgress
       }
       await progressModel.update(values, { where: { id: theirs.id }, silent: true, transaction })
+      await this.updateProgressDuration(theirs, newDuration, transaction)
     }
     for (const mine of itemProgress) {
       userIds.add(mine.userId)

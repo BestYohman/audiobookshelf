@@ -709,12 +709,27 @@ function scanItemFailureLabel(title, path) {
   return `"${path || title || 'unknown item'}"`
 }
 
+/**
+ * Many file systems give the inode value of a deleted file to the next new one.
+ * A file or folder that was moved or renamed also keeps its creation time.
+ *
+ * @param {number|Date} birthtime1
+ * @param {number|Date} birthtime2
+ * @returns {boolean} true if they are the same, or if one is not known
+ */
+function isSameBirthtime(birthtime1, birthtime2) {
+  const [time1, time2] = [birthtime1, birthtime2].map((t) => Number(t?.valueOf() || 0))
+  return !time1 || !time2 || Math.abs(time1 - time2) < 1000
+}
+
+const birthtimeOf = (libraryItem) => libraryItem.birthtimeMs ?? libraryItem.birthtime
+
 function ItemToFileInoMatch(libraryItem1, libraryItem2) {
-  return libraryItem1.isFile && libraryItem2.libraryFiles.some((lf) => lf.ino === libraryItem1.ino)
+  return libraryItem1.isFile && libraryItem2.libraryFiles.some((lf) => lf.ino === libraryItem1.ino && isSameBirthtime(lf.metadata.birthtimeMs, birthtimeOf(libraryItem1)))
 }
 
 function ItemToItemInoMatch(libraryItem1, libraryItem2) {
-  return libraryItem1.ino === libraryItem2.ino
+  return libraryItem1.ino === libraryItem2.ino && isSameBirthtime(birthtimeOf(libraryItem1), birthtimeOf(libraryItem2))
 }
 
 function hasAudioFiles(fileUpdateGroup, itemDir) {
@@ -752,14 +767,25 @@ async function getFolderIdsOnSameDevice(libraryId, folderId) {
   return [folderId, ...[...devices.keys()].filter((id) => id !== folderId && devices.get(id) === devices.get(folderId))]
 }
 
+/**
+ * The watcher also reports files and folders that are gone by now
+ *
+ * @param {string} path
+ */
+async function getStatsIfExists(path) {
+  return (await fs.pathExists(path)) ? fileUtils.getFileTimestampsWithIno(path) : null
+}
+
 async function findLibraryItemByItemToItemInoMatch(libraryId, folderIds, fullPath) {
-  const ino = await fileUtils.getIno(fullPath)
+  const stats = await getStatsIfExists(fullPath)
+  const ino = stats?.ino
   if (!ino) return null
   const existingLibraryItem = await Database.libraryItemModel.findOneExpanded({
     libraryId: libraryId,
     libraryFolderId: folderIds,
     ino: ino
   })
+  if (existingLibraryItem && !isSameBirthtime(existingLibraryItem.birthtime, stats.birthtimeMs)) return null
   if (existingLibraryItem) Logger.debug(`[LibraryScanner] Found library item with matching inode "${ino}" at path "${existingLibraryItem.path}"`)
   return existingLibraryItem
 }
@@ -767,7 +793,8 @@ async function findLibraryItemByItemToItemInoMatch(libraryId, folderIds, fullPat
 async function findLibraryItemByItemToFileInoMatch(libraryId, folderIds, fullPath, isSingleMedia) {
   if (!isSingleMedia) return null
   // check if it was moved from another folder by comparing the ino to the library files
-  const ino = await fileUtils.getIno(fullPath)
+  const stats = await getStatsIfExists(fullPath)
+  const ino = stats?.ino
   if (!ino) return null
   const existingLibraryItem = await Database.libraryItemModel.findOneExpanded(
     [
@@ -783,6 +810,7 @@ async function findLibraryItemByItemToFileInoMatch(libraryId, folderIds, fullPat
       inode: ino
     }
   )
+  if (existingLibraryItem && !existingLibraryItem.libraryFiles.some((lf) => lf.ino === ino && isSameBirthtime(lf.metadata.birthtimeMs, stats.birthtimeMs))) return null
   if (existingLibraryItem) Logger.debug(`[LibraryScanner] Found library item with a library file matching inode "${ino}" at path "${existingLibraryItem.path}"`)
   return existingLibraryItem
 }
@@ -791,9 +819,12 @@ async function findLibraryItemByFileToItemInoMatch(libraryId, folderIds, fullPat
   if (isSingleMedia) return null
   // check if it was moved from the root folder by comparing the ino to the ino of the scanned files
   let itemFileInos = []
+  const birthtimes = new Map()
   for (const itemFile of itemFiles) {
-    const ino = await fileUtils.getIno(Path.posix.join(fullPath, itemFile))
-    if (ino) itemFileInos.push(ino)
+    const stats = await getStatsIfExists(Path.posix.join(fullPath, itemFile))
+    if (!stats?.ino) continue
+    itemFileInos.push(stats.ino)
+    birthtimes.set(stats.ino, stats.birthtimeMs)
   }
   if (!itemFileInos.length) return null
   const existingLibraryItem = await Database.libraryItemModel.findOneExpanded({
@@ -803,6 +834,7 @@ async function findLibraryItemByFileToItemInoMatch(libraryId, folderIds, fullPat
       [sequelize.Op.in]: itemFileInos
     }
   })
+  if (existingLibraryItem && !isSameBirthtime(existingLibraryItem.birthtime, birthtimes.get(existingLibraryItem.ino))) return null
   if (existingLibraryItem) Logger.debug(`[LibraryScanner] Found library item with inode matching one of "${itemFileInos.join(',')}" at path "${existingLibraryItem.path}"`)
   return existingLibraryItem
 }

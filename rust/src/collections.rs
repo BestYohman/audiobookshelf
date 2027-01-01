@@ -266,7 +266,7 @@ fn entry_json(entry: &Obj) -> Result<Option<Value>> {
     }
     let Some(episode) = db().get("podcastEpisodes", media_id)? else { return Ok(None) };
     let Some(id) = db().texts("SELECT id FROM libraryItems WHERE mediaId = ?", p![episode.s("podcastId")])?.pop() else { return Ok(None) };
-    let Some(item) = library::light_items_by_id(&[id.clone()])?.pop() else { return Ok(None) };
+    let Some(item) = library::light_items_by_id(std::slice::from_ref(&id))?.pop() else { return Ok(None) };
     Ok(Some(json!({
         "episodeId": media_id, "episode": library::episode_expanded_json(&Value::Object(episode), &id), "libraryItemId": id, "libraryItem": library::minified(&item)
     })))
@@ -438,7 +438,7 @@ pub async fn add_item(req: Req) -> Res {
     if !req.body.b("libraryItemId") {
         return fail(400, "Request body has no libraryItemId");
     }
-    match entries(&[req.body.clone()], playlist.s("libraryId"))? {
+    match entries(std::slice::from_ref(&req.body), playlist.s("libraryId"))? {
         Err(message) => fail(400, if message == "Items not found" { "Library item not found" } else { message }),
         Ok(entries) if append_entries(playlist.s("id"), &entries)? == 0 => fail(400, "Item already in playlist"),
         Ok(_) => answer_playlist(playlist.s("id"), Some("playlist_updated")),

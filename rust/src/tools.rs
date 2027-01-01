@@ -469,6 +469,12 @@ async fn version_of(path: &str) -> Option<String> {
     Some(rest.split_whitespace().next()?.trim_start_matches('n').to_string())
 }
 
+/// 5.1 or newer, such as "5.1", "7.0.2-essentials_build" or "2023-02-13-git"
+fn is_new_enough(version: &str) -> bool {
+    let mut numbers = version.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (5, 1)
+}
+
 /// Where the program can be, the best place first
 fn places(name: &str, variable: &str) -> Vec<String> {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
@@ -480,7 +486,7 @@ fn places(name: &str, variable: &str) -> Vec<String> {
     out
 }
 
-/// The path, and if it has the wanted version
+/// The path, and if it is new enough
 async fn find(name: &str, variable: &str) -> Option<(String, bool)> {
     let mut other = None;
     for path in places(name, variable) {
@@ -488,7 +494,7 @@ async fn find(name: &str, variable: &str) -> Option<(String, bool)> {
             return Some((path, true));
         }
         match version_of(&path).await {
-            Some(version) if version.starts_with(WANTED_VERSION) => return Some((path, true)),
+            Some(version) if is_new_enough(&version) => return Some((path, true)),
             Some(_) => other = other.or(Some((path, false))),
             None => {}
         }
@@ -557,6 +563,16 @@ pub async fn find_programs() {
 mod tests {
     use super::*;
     use crate::json::obj;
+
+    #[test]
+    fn versions_of_ffmpeg() {
+        for version in ["5.1", "5.1.2-static", "7.0.2-essentials_build-www.gyan.dev", "2023-02-13-git-2296078397", "10.0"] {
+            assert!(is_new_enough(version), "{version}");
+        }
+        for version in ["5.0.1", "4.4", "N-92722-gf22fcd4483", ""] {
+            assert!(!is_new_enough(version), "{version}");
+        }
+    }
 
     #[test]
     fn tags() {

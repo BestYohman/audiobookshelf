@@ -193,7 +193,7 @@ pub fn parse(text: &str) -> Vec<String> {
         // "Sanderson, Brandon": the first part is a last name alone
         let starts_with_last = text.contains(',') && (!parts[0].contains(' ') || parse_full(parts[0]).first.is_empty());
         if starts_with_last {
-            if parts.len() % 2 != 0 {
+            if !parts.len().is_multiple_of(2) {
                 parts.pop();
             }
             names.extend(parts.chunks(2).map(|c| (c[1].to_string(), c[0].to_string())));

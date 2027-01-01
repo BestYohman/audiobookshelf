@@ -198,7 +198,7 @@ async fn google(title: &str, author: &str) -> Vec<Value> {
     let found = get("GoogleBooks", &format!("https://www.googleapis.com/books/v1/volumes?{query}"), &[]).await.unwrap_or_default();
     let result = |item: &Value| {
         let v = item.g("volumeInfo").as_object()?;
-        let cover = v.g("imageLinks").as_object().and_then(|l| l.values().last()).and_then(Value::as_str).map(|l| l.replacen("http:", "https:", 1));
+        let cover = v.g("imageLinks").as_object().and_then(|l| l.values().next_back()).and_then(Value::as_str).map(|l| l.replacen("http:", "https:", 1));
         let isbn = ["ISBN_13", "ISBN_10"].iter().find_map(|kind| v.arr("industryIdentifiers").iter().find(|i| i.s("type") == *kind)).and_then(|i| i.opt("identifier"));
         let out = json!({
             "id": item.g("id"), "title": v.g("title"), "subtitle": v.opt("subtitle"), "author": v.g("authors").as_array().map(|_| v.strings("authors").join(", ")), "publisher": v.g("publisher"),

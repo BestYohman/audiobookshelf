@@ -214,7 +214,7 @@ try {
 
   // The programs may only know the releases of this fork
   const tray = fs.readFileSync(path.join(installDir, 'AudiobookshelfTray.exe'))
-  const has = (text) => tray.includes(Buffer.from(text, 'utf16le'))
+  const has = (text) => tray.includes(text) || tray.includes(Buffer.from(text, 'utf16le'))
   check('the tray program updates from this fork', has('BestYohman') && !has('audiobookshelf-windows') && !has('github.com/audiobookshelf/'))
   const page = await fetch(`${base}/login`).then((r) => r.text())
   const scripts = [...page.matchAll(/(?:src|href)="([^"]+\.js)"/g)].map((m) => m[1])
@@ -249,7 +249,7 @@ try {
   await updatesItself(installDir)
 
   spawnSync(path.join(installDir, 'unins000.exe'), ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'], { timeout: 120000 })
-  for (let i = 0; i < 30 && fs.existsSync(path.join(installDir, 'audiobookshelf.exe')); i++) await sleep(1000)
+  for (let i = 0; i < 30 && fs.existsSync(installDir); i++) await sleep(1000)
   check('uninstalled', !fs.existsSync(installDir), fs.existsSync(installDir) && files().join(', '))
   check('the data stays after uninstalling', fs.existsSync(path.join(dataDir, 'config', 'absdatabase.sqlite')) && reg('DataDir') === dataDir)
   check('it does not start with Windows any more', reg('Audiobookshelf', RUN) === null, reg('Audiobookshelf', RUN))

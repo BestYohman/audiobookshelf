@@ -30,7 +30,7 @@ fn may_see(user: &User, task: &Task) -> bool {
         return false;
     }
     if let Some(id) = &task.item_id {
-        return crate::library::light_items_by_id(&[id.clone()]).ok().and_then(|i| i.into_iter().next()).is_some_and(|i| user.can_see_item(&i));
+        return crate::library::light_items_by_id(std::slice::from_ref(id)).ok().and_then(|i| i.into_iter().next()).is_some_and(|i| user.can_see_item(&i));
     }
     task.data["data"].opt("libraryId").is_some_and(|id| user.can_see_library(id))
 }

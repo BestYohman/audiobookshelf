@@ -64,6 +64,7 @@ fn add(to: &mut Where, more: Where) {
     to.params.extend(more.params);
 }
 
+#[derive(Default)]
 pub struct Wanted<'a> {
     pub filter: &'a str,
     pub sort: &'a str,
@@ -77,11 +78,6 @@ pub struct Wanted<'a> {
     pub home: bool,
 }
 
-impl Default for Wanted<'_> {
-    fn default() -> Self {
-        Wanted { filter: "", sort: "", desc: false, limit: 0, offset: 0, collapse: false, include: vec![], home: false }
-    }
-}
 
 impl Wanted<'_> {
     fn has(&self, what: &str) -> bool {

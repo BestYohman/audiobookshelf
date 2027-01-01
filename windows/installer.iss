@@ -47,6 +47,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [InstallDelete]
 ; What versions before 2.40.0 had in this folder
 Type: files; Name: "{app}\*.dll"; Check: HasOldTrayProgram
+Type: files; Name: "{app}\libnusqlite3.dll*"
 Type: files; Name: "{app}\*.pdb"; Check: HasOldTrayProgram
 Type: files; Name: "{app}\*.config"; Check: HasOldTrayProgram
 Type: filesandordirs; Name: "{app}\Resources"; Check: HasOldTrayProgram
@@ -78,7 +79,7 @@ Filename: "{app}\AudiobookshelfTray.exe"; Description: "{cm:LaunchProgram,Audiob
 ; The server loads these itself when they are missing
 Type: files; Name: "{app}\ffmpeg.exe"
 Type: files; Name: "{app}\ffprobe.exe"
-Type: files; Name: "{app}\libnusqlite3.dll"
+Type: files; Name: "{app}\libnusqlite3.dll*"
 Type: filesandordirs; Name: "{app}\client-react"
 Type: dirifempty; Name: "{app}"
 

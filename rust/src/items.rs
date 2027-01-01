@@ -658,9 +658,10 @@ pub async fn replace(req: Req) -> Res {
     if !db().get("libraryItems", wanted)?.is_some_and(|r| usable(&r)) {
         return fail(400, "Invalid replacement");
     }
-    if playback::is_playing(wanted) {
+    if playback::is_playing_now(wanted) {
         return fail(409, "The replacement is being played right now");
     }
+    let _turn = scan::STEP.lock().await;
     let mut log = scan::ScanLog::new(item.s("relPath"));
     if !upgrade::replace(id, wanted, &mut log)? {
         return fail(400, "Invalid replacement");

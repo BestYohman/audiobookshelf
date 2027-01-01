@@ -53,8 +53,9 @@ pub fn open_list() -> Vec<Obj> {
     OPEN.lock().iter().map(|s| s.data.clone()).collect()
 }
 
-pub fn is_playing(item_id: &str) -> bool {
-    OPEN.lock().iter().any(|s| s.data.s("libraryItemId") == item_id)
+/// Listened to in the last five minutes. An open page alone does not count.
+pub fn is_playing_now(item_id: &str) -> bool {
+    OPEN.lock().iter().any(|s| s.data.s("libraryItemId") == item_id && s.data.i("updatedAt") > now() - 5 * 60 * 1000)
 }
 
 /// The same book has another item now

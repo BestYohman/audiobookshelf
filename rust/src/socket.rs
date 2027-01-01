@@ -36,6 +36,11 @@ fn send(socket: &SocketRef, event: &str, data: &Value) {
     let _ = socket.emit(event, data);
 }
 
+/// If a page or an app is open at all
+pub fn anybody() -> bool {
+    !CLIENTS.read().is_empty()
+}
+
 /// To everyone who is signed in
 pub fn emit(event: &str, data: Value) {
     emit_if(event, data, |_| true);
@@ -82,7 +87,7 @@ pub fn emit_items(event: &str, items: &[Obj]) {
 
 /// The same item was changed: reads it again and sends it
 pub fn emit_item_id(event: &str, item_id: &str) {
-    if CLIENTS.read().is_empty() {
+    if !anybody() {
         return;
     }
     if let Ok(Some(item)) = library::load_item(item_id) {

@@ -1,19 +1,16 @@
-Based on Audiobookshelf 2.39.0.
+**Rewritten in Rust to use less RAM**
 
-**Upgrading books**
+The server and the program next to the clock are new. With 1,800 books the server uses about 20 MB where the version before used about 130 MB, and about 30 MB instead of 320 MB during a scan.
 
-- A book stays the same book when its files are replaced: in the same folder, in a new folder or on another drive. Listening positions, bookmarks, collections, playlists and edited details stay.
-- Files that are replaced under the same name are noticed.
-- Chapters and length come from the new files.
-- A missing book has a **Find replacement** button for when the right copy is not certain.
-- Books on one drive are no longer mixed up with books on another drive.
-- This can be turned off in the settings of a library.
+Everything works as before: web page, apps, users, listening positions, book upgrades, podcasts, e-books, backups and share links. The database keeps its form, so you can go back to v2.39.1 with its installer.
 
-**Also**
+**Small improvements**
 
-- Crash and security fixes made to Audiobookshelf after 2.39.0.
-- Updates only come from this fork.
+- "Server Messages" keeps its place while you read.
+- The settings say what is wrong and warn before you choose an empty data folder.
+- An update is checked before it is installed.
+- Episodes in M4A format get their tags when they are downloaded.
 
 **Installing**
 
-Run the installer over the Audiobookshelf that is installed now. The data folder, port and settings stay, and the database is copied to `update-backups` in the data folder first.
+Run the installer over the Audiobookshelf that is installed now, or choose "Check for Updates" in the menu of its icon. The data folder, port and settings stay, and the database is copied to `update-backups` in the data folder first.

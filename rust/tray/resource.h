@@ -1,0 +1,11 @@
+#define IDI_APP 1
+#define IDD_SETTINGS 100
+#define IDD_LOGS 101
+#define IDC_PORT 1001
+#define IDC_FOLDER 1002
+#define IDC_BROWSE 1003
+#define IDC_ENVIRONMENT 1004
+#define IDC_LINES 1010
+#define IDC_COPY 1011
+#define IDC_COPY_ALL 1012
+#define IDC_OPEN_FOLDER 1013

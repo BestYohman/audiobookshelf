@@ -13,7 +13,8 @@ pub fn give_back() {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation, HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
+        use windows_sys::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+        use windows_sys::Win32::System::SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
         let options = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
         // SAFETY: without a heap all heaps of the process are meant, and the size fits to `options`
         unsafe { HeapSetInformation(std::ptr::null_mut(), HeapOptimizeResources, (&raw const options).cast(), size_of_val(&options)) };

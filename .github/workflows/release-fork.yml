@@ -5,7 +5,7 @@ name: Build and Release
 on:
   workflow_dispatch:
   push:
-    branches: [book-upgrades]
+    branches: [rust]
 
 permissions:
   contents: write
@@ -15,98 +15,82 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The original tray program and installer that windows/tray.patch belongs to
-  TRAY_REPOSITORY: https://github.com/audiobookshelf/audiobookshelf-windows.git
-  TRAY_COMMIT: 03b902f0ef8ca7120268161ca1aeb88931c435f5
+  # What is installed first in the update tests
   ORIGINAL_VERSION: v2.39.0.1
+  LAST_VERSION: v2.39.1
 
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
     defaults:
       run:
         shell: bash
-        working-directory: audiobookshelf
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: audiobookshelf
 
       - uses: actions/setup-node@v4
         with:
-          node-version-file: audiobookshelf/.nvmrc
+          node-version-file: .nvmrc
 
       - name: Read version
         id: version
-        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          grep -q "^version = \"$version\"" rust/Cargo.toml || { echo "package.json and rust/Cargo.toml have different versions"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
 
       - name: Install tools
-        run: |
-          choco install ffmpeg innosetup -y --no-progress
-          npm install -g @yao-pkg/pkg
+        run: choco install ffmpeg innosetup -y --no-progress
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Build web pages
+        run: npm run client
 
-      - name: Run server tests
-        if: ${{ !contains(github.event.head_commit.message, '[installer only]') }}
-        run: |
-          curl -fsSL -o ../nusqlite3.zip https://github.com/mikiher/nunicode-sqlite/releases/download/v1.2/libnusqlite3-win-x64.zip
-          7z x -y -o../nusqlite3 ../nusqlite3.zip > /dev/null
-          export NUSQLITE3_PATH="$(cygpath -m "$PWD/../nusqlite3/libnusqlite3.dll")"
-          npm test
+      - name: Run tests
+        working-directory: rust
+        run: cargo test --workspace --release --locked
 
-      - name: Build server
-        run: npm run build-win-no-compress
+      - name: Build programs
+        working-directory: rust
+        run: cargo build --workspace --release --locked
 
       - name: Replace books on two drives
-        if: ${{ !contains(github.event.head_commit.message, '[installer only]') }}
         timeout-minutes: 15
         env:
-          SERVER_EXE: dist/win/audiobookshelf.exe
+          SERVER_EXE: rust/target/release/audiobookshelf.exe
           SECOND_DRIVE: 'D:/'
         run: node scripts/upgrade-test/run.mjs
 
-      - name: Get tray program
-        working-directory: .
-        run: |
-          git clone -q -c core.autocrlf=false -c core.eol=lf "$TRAY_REPOSITORY" audiobookshelf-windows
-          cd audiobookshelf-windows
-          git -c advice.detachedHead=false checkout -q "$TRAY_COMMIT"
-          git apply --verbose ../audiobookshelf/windows/tray.patch
-
-      - name: Build tray program
-        working-directory: audiobookshelf-windows
-        run: dotnet build -c Release
-
       - name: Build installer
-        working-directory: audiobookshelf-windows
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          & $iscc "/DMyAppVersion=v${{ steps.version.outputs.version }}" Setup\Installer.iss
+          & $iscc "/DVersion=${{ steps.version.outputs.version }}" windows\installer.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Move-Item Setup\Output\AudiobookshelfInstaller.exe "..\AudiobookshelfInstaller.v${{ steps.version.outputs.version }}.exe"
-
-      - name: Install it over the original
-        timeout-minutes: 25
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$ORIGINAL_VERSION" --repo audiobookshelf/audiobookshelf-windows --pattern '*.exe' --output ../original.exe
-          node windows/test-update.mjs ../original.exe "../AudiobookshelfInstaller.v${{ steps.version.outputs.version }}.exe" "${{ steps.version.outputs.version }}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: installer
-          path: AudiobookshelfInstaller.*.exe
+          path: windows/output/AudiobookshelfInstaller.*.exe
+
+      - name: Update from the original, and from the version before
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$ORIGINAL_VERSION" --repo audiobookshelf/audiobookshelf-windows --pattern '*.exe' --output original.exe
+          gh release download "$LAST_VERSION" --pattern '*.exe' --output last.exe
+          node windows/test-update.mjs original.exe last.exe "windows/output/AudiobookshelfInstaller.v${{ steps.version.outputs.version }}.exe" "${{ steps.version.outputs.version }}"
 
   release:
     needs: windows
-    if: contains(github.event.head_commit.message, '[release]') && !contains(github.event.head_commit.message, '[installer only]')
+    if: contains(github.event.head_commit.message, '[release]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

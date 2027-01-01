@@ -1,14 +1,18 @@
-// Installs the original program, uses it, installs this fork over it, and checks that nothing is lost.
+// Installs the original program, uses it, installs this version over it, and checks that nothing is lost.
+// Then it does the same with the version before, lets the program update itself, and uninstalls it.
 //
-//   node windows/test-update.mjs <original installer> <installer of this fork> <version of this fork>
+//   node windows/test-update.mjs <original installer> <last installer of this fork> <new installer> <new version>
 //
 // Only for a throwaway Windows PC: it changes the installed Audiobookshelf.
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
+import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 
-const [originalInstaller, forkInstaller, forkVersion] = process.argv.slice(2).map((a, i) => (i < 2 ? path.resolve(a) : a))
+const [originalInstaller, lastInstaller, forkInstaller, forkVersion] = process.argv.slice(2).map((a, i) => (i < 3 ? path.resolve(a) : a))
+const RUN = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
 const KEY = 'HKCU\\Software\\Audiobookshelf'
 const UNINSTALL = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
 const PORT = '13555'
@@ -24,8 +28,8 @@ const check = (name, ok, detail = '') => {
   if (!ok) problems.push(name)
 }
 
-const reg = (name) => {
-  const result = spawnSync('reg', ['query', KEY, '/v', name], { encoding: 'utf8' })
+const reg = (name, key = KEY) => {
+  const result = spawnSync('reg', ['query', key, '/v', name], { encoding: 'utf8' })
   return result.status === 0 ? result.stdout.trim().split(/ {4}/).pop().trim() : null
 }
 const setReg = (name, type, value) => execFileSync('reg', ['add', KEY, '/v', name, '/t', type, '/d', value, '/f'])
@@ -72,6 +76,64 @@ function makeBook(folder, title, seconds, kbps) {
   const dir = path.join(booksDir, 'Ann Author', folder)
   fs.mkdirSync(dir, { recursive: true })
   execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', `sine=duration=${seconds}`, '-metadata', `album=${title}`, '-metadata', 'artist=Ann Author', '-c:a', 'aac', '-b:a', `${kbps}k`, path.join(dir, `${title}.m4b`)])
+}
+
+/** The program finds a newer version in a list of releases, asks, loads it and installs it */
+async function updatesItself(installDir) {
+  const installer = fs.readFileSync(forkInstaller)
+  const name = 'AudiobookshelfInstaller.v99.0.0.exe'
+  const asked = []
+  const site = http.createServer((req, res) => {
+    asked.push(req.url)
+    if (req.url.startsWith('/releases')) res.end(JSON.stringify([{ tag_name: 'v99.0.0', assets: [{ name, size: installer.length, digest: `sha256:${crypto.createHash('sha256').update(installer).digest('hex')}`, browser_download_url: `http://127.0.0.1:13556/${name}` }] }]))
+    else res.end(installer)
+  })
+  await new Promise((resolve) => site.listen(13556, '127.0.0.1', resolve))
+  closeTray()
+  await waitUntilStopped()
+  const before = fs.statSync(path.join(installDir, 'AudiobookshelfTray.exe')).ctimeMs
+  spawn(path.join(installDir, 'AudiobookshelfTray.exe'), { detached: true, stdio: 'ignore', env: { ...process.env, AUDIOBOOKSHELF_TEST_RELEASES: 'http://127.0.0.1:13556/releases' } }).unref()
+  await waitForServer(forkVersion)
+  // It looks for updates after a minute
+  let question = ''
+  for (let i = 0; i < 100 && !question; i++) { await sleep(1000); question = windows('press') }
+  check('it asks about the newer version', question.includes('v99.0.0'), question)
+  await waitUntilStopped()
+  await waitForServer(forkVersion)
+  site.close()
+  check('it loaded the installer', asked.includes(`/${name}`), asked.join())
+  check('it installed the newer version by itself', fs.statSync(path.join(installDir, 'AudiobookshelfTray.exe')).ctimeMs > before)
+  await login()
+  check('all books are there after it updated itself', (await books()).length === 2)
+}
+
+/** Closes the program as the installer does, or presses "Yes" in its question and returns the text of it */
+function windows(what) {
+  const script = `
+Add-Type @'
+using System; using System.Text; using System.Runtime.InteropServices;
+public static class W {
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr w, StringBuilder t, int n);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr w, uint m, IntPtr a, IntPtr b);
+}
+'@
+if ('${what}' -eq 'close') { [void][W]::PostMessage([W]::FindWindow([NullString]::Value, 'AudiobookshelfTray'), 0x10, [IntPtr]0, [IntPtr]0); exit }
+$w = [W]::FindWindow('#32770', 'Audiobookshelf')
+if ($w -eq [IntPtr]0) { exit }
+$c = [IntPtr]0
+while (($c = [W]::FindWindowEx($w, $c, 'Static', [NullString]::Value)) -ne [IntPtr]0) { $t = New-Object Text.StringBuilder 1000; [void][W]::GetWindowText($c, $t, 1000); Write-Output $t.ToString() }
+[void][W]::PostMessage($w, 0x111, [IntPtr]6, [IntPtr]0)`
+  return spawnSync('powershell', ['-NoProfile', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8' }).stdout.trim()
+}
+const closeTray = () => windows('close')
+async function waitUntilStopped() {
+  for (let i = 0; i < 60; i++) {
+    if (!(await fetch(`${base}/status`).catch(() => null))) return
+    await sleep(500)
+  }
+  throw new Error('the server does not stop')
 }
 
 let library
@@ -159,11 +221,38 @@ try {
   const code = (await Promise.all(scripts.map((s) => fetch(new URL(s, `${base}/`)).then((r) => r.text())))).join('\n')
   check('the web page looks for updates of this fork', code.includes('BestYohman/audiobookshelf') && !/repos\/(advplyr|audiobookshelf)\/audiobookshelf/.test(code), `${scripts.length} scripts`)
 
+  const files = () => fs.readdirSync(installDir).sort()
+  const known = ['AudiobookshelfTray.exe', 'LICENSE.txt', 'audiobookshelf.exe', 'ffmpeg.exe', 'ffprobe.exe', 'unins000.dat', 'unins000.exe', 'unins000.msg']
+  check('nothing of the original program is left', files().every((f) => known.includes(f)), files().join(', '))
+  check('it starts together with Windows', reg('Audiobookshelf', RUN) === `"${path.join(installDir, 'AudiobookshelfTray.exe')}"`, reg('Audiobookshelf', RUN))
+  const memory = (name) => spawnSync('powershell', ['-NoProfile', '-Command', `(Get-Process ${name}).PrivateMemorySize64 / 1MB; (Get-Process ${name}).WorkingSet64 / 1MB`], { encoding: 'utf8' }).stdout.trim().split(/\s+/).map((n) => Math.round(n))
+  for (const name of ['audiobookshelf', 'AudiobookshelfTray']) console.log(`RAM of ${name}: ${memory(name)[0]} MB of its own, ${memory(name)[1]} MB with parts that programs share`)
+
   install(forkInstaller, 'update-again')
   await waitForServer(forkVersion)
   await login()
   check('a second update keeps the first saved database', backups().length === 2 && backups().some((f) => f.startsWith('absdatabase-original-')) && backups().includes('absdatabase-before-last-update.sqlite'), backups().join())
   check('all books are there after a second update', (await books()).length === 2)
+
+  // Back to the version before, as somebody would do who is not happy with the new one
+  install(lastInstaller, 'version-before')
+  await waitForServer('2.39.1')
+  await login()
+  check('the version before can still use the data', (await books()).length === 2)
+  install(forkInstaller, 'update-from-version-before')
+  await waitForServer(forkVersion)
+  await login()
+  check('all books are there after the update from the version before', (await books()).length === 2)
+  check('one entry in the list of apps', uninstallEntries().length === 1, uninstallEntries().join())
+  check('nothing of the version before is left', files().every((f) => known.includes(f)), files().join(', '))
+
+  await updatesItself(installDir)
+
+  spawnSync(path.join(installDir, 'unins000.exe'), ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'], { timeout: 120000 })
+  for (let i = 0; i < 30 && fs.existsSync(path.join(installDir, 'audiobookshelf.exe')); i++) await sleep(1000)
+  check('uninstalled', !fs.existsSync(installDir), fs.existsSync(installDir) && files().join(', '))
+  check('the data stays after uninstalling', fs.existsSync(path.join(dataDir, 'config', 'absdatabase.sqlite')) && reg('DataDir') === dataDir)
+  check('it does not start with Windows any more', reg('Audiobookshelf', RUN) === null, reg('Audiobookshelf', RUN))
 } catch (error) {
   console.log(error.stack)
   problems.push(error.message)

@@ -205,7 +205,7 @@ async fn find_cover(audio_files: &[Value], ebook_path: Option<&str>, ebook: Opti
     }
     if settings::server().b("scannerFindCovers") {
         let provider = settings::server().str("scannerCoverProvider");
-        for url in find::find_covers(&provider, title, authors).await.into_iter().take(2) {
+        for url in find::find_covers(&provider, title, authors, 2).await.into_iter().take(2) {
             match covers::download(&url, item_id, folder, false).await {
                 Ok(path) => return Some(path),
                 Err(err) => log.error(format!("Failed to download cover from url \"{url}\": {err}")),

@@ -233,7 +233,8 @@ fn write_zip(files: Vec<(String, String)>, out: ToBrowser) -> Result<()> {
     Ok(())
 }
 
-fn zip_body(files: Vec<(String, String)>) -> Body {
+/// Files with the names that they get in the zip file
+pub fn zip_files(files: Vec<(String, String)>) -> Body {
     let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
     let errors = sender.clone();
     tokio::task::spawn_blocking(move || {
@@ -256,12 +257,12 @@ pub fn zip_stream(paths: Vec<(String, bool)>) -> Body {
             files.extend(list_everything(&path).into_iter().map(|(full, rel)| (full, format!("{}/{rel}", basename(&path)))));
         }
     }
-    zip_body(files)
+    zip_files(files)
 }
 
 /// The content of one folder
 pub fn zip_folder(path: &str) -> Body {
-    zip_body(list_everything(path))
+    zip_files(list_everything(path))
 }
 
 /// Every file below a folder with its full and its relative path, also hidden ones

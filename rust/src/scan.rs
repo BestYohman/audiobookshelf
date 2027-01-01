@@ -27,8 +27,18 @@ pub fn cancel(library_id: &str) {
     }
 }
 
-fn is_cancelled(library_id: &str) -> bool {
+pub fn is_cancelled(library_id: &str) -> bool {
     RUNNING.lock().get(library_id).copied().unwrap_or(false)
+}
+
+/// Only one scan or match of a library at a time. Returns false if one is running.
+pub fn begin(library_id: &str) -> bool {
+    let mut running = RUNNING.lock();
+    !running.contains_key(library_id) && running.insert(library_id.to_string(), false).is_none()
+}
+
+pub fn end(library_id: &str) {
+    RUNNING.lock().remove(library_id);
 }
 
 // Report of a scan
@@ -422,12 +432,8 @@ pub async fn scan_library(library_id: &str, force: bool) {
     if library.arr("folders").is_empty() {
         return warn!("[LibraryScanner] Library has no folders to scan \"{name}\"");
     }
-    {
-        let mut running = RUNNING.lock();
-        if running.contains_key(library_id) {
-            return error!("[LibraryScanner] Already scanning {library_id}");
-        }
-        running.insert(library_id.to_string(), false);
+    if !begin(library_id) {
+        return error!("[LibraryScanner] Already scanning {library_id}");
     }
     let precedence = library["settings"].g("metadataPrecedence").clone();
     let is_book = !libraries::is_podcast(&library);
@@ -447,7 +453,7 @@ pub async fn scan_library(library_id: &str, force: bool) {
     let text = format!("{} ({})", results.text(), elapsed_pretty(elapsed as f64 / 1000.0));
     task.set("scanResults", json!({ "added": results.added, "updated": results.updated, "missing": results.missing, "elapsed": elapsed, "text": text }));
     log.info(format!("Scan of \"{name}\" ended: {text}"));
-    RUNNING.lock().remove(library_id);
+    end(library_id);
     crate::memory::give_back();
     match outcome {
         Ok(true) => {

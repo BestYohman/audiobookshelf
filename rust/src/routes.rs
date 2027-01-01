@@ -2,7 +2,7 @@
 use crate::db::db;
 use crate::http::{code, json, ok, Req, Res, Routes};
 use crate::json::J;
-use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, info, items, libraries, misc, notifications, playback, settings, share, stats, stream, users, warn};
+use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, find, info, items, libraries, misc, notifications, playback, podcasts, settings, share, stats, stream, users, warn};
 use axum::http::Method;
 use serde_json::json;
 
@@ -232,6 +232,31 @@ pub fn all() -> Routes {
     r.post("/api/emails/test", emails::send_test);
     r.post("/api/emails/ereader-devices", emails::update_devices);
     r.post("/api/emails/send-ebook-to-device", emails::send_ebook);
+
+    r.post("/api/podcasts", podcasts::create);
+    r.post("/api/podcasts/feed", podcasts::feed);
+    r.post("/api/podcasts/opml/parse", podcasts::parse_opml);
+    r.post("/api/podcasts/opml/create", podcasts::create_from_opml);
+    r.post("/api/podcasts/episodes/batch/get", podcasts::batch_get);
+    r.post("/api/podcasts/episodes/batch/update", podcasts::batch_update);
+    r.post("/api/podcasts/episodes/batch/delete", podcasts::batch_delete);
+    r.post("/api/podcasts/episodes/batch/download", podcasts::batch_download);
+    r.get("/api/podcasts/:id/checknew", podcasts::check_new);
+    r.get("/api/podcasts/:id/downloads", podcasts::downloads);
+    r.get("/api/podcasts/:id/clear-queue", podcasts::clear_queue);
+    r.get("/api/podcasts/:id/search-episode", podcasts::find_episode);
+    r.post("/api/podcasts/:id/download-episodes", podcasts::download_episodes);
+    r.post("/api/podcasts/:id/match-episodes", podcasts::match_episodes);
+    r.get("/api/podcasts/:id/episode/:episodeId", podcasts::episode);
+    r.patch("/api/podcasts/:id/episode/:episodeId", podcasts::update_episode);
+    r.delete("/api/podcasts/:id/episode/:episodeId", podcasts::remove_episode);
+
+    r.get("/api/search/covers", find::covers_api);
+    r.get("/api/search/books", find::books);
+    r.get("/api/search/podcast", find::podcasts);
+    r.get("/api/search/authors", find::author);
+    r.get("/api/search/chapters", find::chapters);
+    r.get("/api/search/providers", find::all_providers);
 
     r.post("/api/cache/purge", misc::purge_cache);
     r.post("/api/cache/items/purge", misc::purge_items_cache);

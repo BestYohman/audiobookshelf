@@ -5,6 +5,8 @@
 mod accounts;
 mod audio;
 mod auth;
+mod authors;
+mod backups;
 mod book_scan;
 mod cfg;
 mod collections;
@@ -27,8 +29,10 @@ mod library;
 mod log;
 mod memory;
 mod migrate;
+mod misc;
 mod names;
 mod net;
+mod notifications;
 mod oidc;
 mod pages;
 mod parse;
@@ -90,6 +94,7 @@ async fn run() -> Result<()> {
     files::clean_temp_dir();
     users::clean_up()?;
     share::close_expired()?;
+    feeds::clean_up()?;
     tools::find_programs().await;
 
     let routes = Arc::new(routes::all());

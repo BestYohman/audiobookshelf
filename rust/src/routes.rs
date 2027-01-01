@@ -2,7 +2,7 @@
 use crate::db::db;
 use crate::http::{code, json, ok, Req, Res, Routes};
 use crate::json::J;
-use crate::{accounts, auth, cfg, collections, covers, info, items, libraries, playback, settings, share, stats, stream, users, warn};
+use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, info, items, libraries, misc, notifications, playback, settings, share, stats, stream, users, warn};
 use axum::http::Method;
 use serde_json::json;
 
@@ -190,7 +190,73 @@ pub fn all() -> Routes {
     r.post("/api/session/:id/sync", playback::sync_open);
     r.post("/api/session/:id/close", playback::close_open);
 
+    r.open(get.clone(), "/feed/:slug", feeds::get);
+    r.open(get.clone(), "/feed/:slug/item/:episodeId/*", feeds::episode);
+    r.open(get.clone(), "/feed/:slug/:file", feeds::cover);
+    r.get("/api/feeds", feeds::list);
+    r.post("/api/feeds/item/:itemId/open", feeds::open_for_item);
+    r.post("/api/feeds/collection/:collectionId/open", feeds::open_for_collection);
+    r.post("/api/feeds/series/:seriesId/open", feeds::open_for_series);
+    r.post("/api/feeds/:id/close", feeds::close_one);
+
+    r.get("/api/backups", backups::list);
+    r.post("/api/backups", backups::create);
+    r.patch("/api/backups/path", backups::set_path);
+    r.post("/api/backups/upload", backups::upload);
+    r.delete("/api/backups/:id", backups::delete);
+    r.get("/api/backups/:id/download", backups::download);
+    r.get("/api/backups/:id/apply", backups::apply);
+
+    r.get("/api/filesystem", misc::paths);
+    r.post("/api/filesystem/pathexists", misc::path_exists_check);
+    r.get("/api/authors/:id", authors::one);
+    r.patch("/api/authors/:id", authors::update);
+    r.delete("/api/authors/:id", authors::delete);
+    r.post("/api/authors/:id/match", authors::quick_match);
     r.open(get, "/api/authors/:id/image", covers::get_author_image);
+    r.post("/api/authors/:id/image", authors::upload_image);
+    r.delete("/api/authors/:id/image", authors::delete_image);
+    r.get("/api/series/:id", authors::one_series);
+    r.patch("/api/series/:id", authors::update_series);
+
+    r.get("/api/notifications", notifications::get);
+    r.patch("/api/notifications", notifications::update);
+    r.get("/api/notificationdata", notifications::data);
+    r.get("/api/notifications/test", notifications::fire_test);
+    r.post("/api/notifications", notifications::create);
+    r.delete("/api/notifications/:id", notifications::remove);
+    r.patch("/api/notifications/:id", notifications::update_one);
+    r.get("/api/notifications/:id/test", notifications::test_one);
+    r.get("/api/emails/settings", emails::get_settings);
+    r.patch("/api/emails/settings", emails::patch_settings);
+    r.post("/api/emails/test", emails::send_test);
+    r.post("/api/emails/ereader-devices", emails::update_devices);
+    r.post("/api/emails/send-ebook-to-device", emails::send_ebook);
+
+    r.post("/api/cache/purge", misc::purge_cache);
+    r.post("/api/cache/items/purge", misc::purge_items_cache);
+    r.get("/api/custom-metadata-providers", custom_providers::list);
+    r.post("/api/custom-metadata-providers", custom_providers::create);
+    r.delete("/api/custom-metadata-providers/:id", custom_providers::delete);
+    r.get("/api/api-keys", misc::keys);
+    r.post("/api/api-keys", misc::create_key);
+    r.patch("/api/api-keys/:id", misc::update_key);
+    r.delete("/api/api-keys/:id", misc::delete_key);
+    r.post("/api/upload", misc::upload);
+    r.get("/api/tasks", misc::tasks);
+    r.patch("/api/settings", misc::update_settings);
+    r.patch("/api/sorting-prefixes", misc::update_sorting_prefixes);
+    r.get("/api/tags", misc::tags);
+    r.post("/api/tags/rename", misc::rename_tag);
+    r.delete("/api/tags/:tag", misc::delete_tag);
+    r.get("/api/genres", misc::genres);
+    r.post("/api/genres/rename", misc::rename_genre);
+    r.delete("/api/genres/:genre", misc::delete_genre);
+    r.post("/api/validate-cron", misc::validate_cron);
+    r.get("/api/auth-settings", misc::auth_settings);
+    r.patch("/api/auth-settings", misc::update_auth_settings);
+    r.post("/api/watcher/update", misc::watcher_update);
+    r.get("/api/logger-data", misc::logger_data);
     r.post("/api/share/mediaitem", share::create);
     r.delete("/api/share/mediaitem/:id", share::delete);
     r.get("/api/stats/year/:year", stats::admin_year);

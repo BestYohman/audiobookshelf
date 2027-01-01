@@ -253,7 +253,7 @@ pub fn zip_stream(paths: Vec<(String, bool)>) -> Body {
         if is_file {
             files.push((path.clone(), basename(&path).to_string()));
         } else {
-            files.extend(all_in(&path).into_iter().map(|(full, rel)| (full, format!("{}/{rel}", basename(&path)))));
+            files.extend(list_everything(&path).into_iter().map(|(full, rel)| (full, format!("{}/{rel}", basename(&path)))));
         }
     }
     zip_body(files)
@@ -261,10 +261,11 @@ pub fn zip_stream(paths: Vec<(String, bool)>) -> Body {
 
 /// The content of one folder
 pub fn zip_folder(path: &str) -> Body {
-    zip_body(all_in(path))
+    zip_body(list_everything(path))
 }
 
-fn all_in(path: &str) -> Vec<(String, String)> {
+/// Every file below a folder with its full and its relative path, also hidden ones
+pub fn list_everything(path: &str) -> Vec<(String, String)> {
     fn add(root: &str, rel: &str, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(format!("{root}/{rel}")).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();

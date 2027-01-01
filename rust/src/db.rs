@@ -441,6 +441,25 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+/// Replaces everything in the database with the content of another file. If something goes wrong, nothing changes.
+pub fn restore(from: &str) -> Result<()> {
+    {
+        let source = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        source.query_row("SELECT COUNT(*) FROM libraries", [], |_| Ok(())).context("This is not a database of Audiobookshelf")?;
+        let _guard = db().lock();
+        let mut target = Connection::open(path())?;
+        target.busy_timeout(std::time::Duration::from_secs(10))?;
+        rusqlite::backup::Backup::new(&source, &mut target)?.run_to_completion(10_000, std::time::Duration::ZERO, None)?;
+    }
+    info!("[Database] The content of \"{from}\" is in place");
+    let old = db();
+    let _guard = old.lock();
+    init()?;
+    // The connection from before stays open, but without memory
+    let _ = _guard.execute_batch("PRAGMA shrink_memory;");
+    Ok(())
+}
+
 /// Closes the file, so that it can be replaced. Nothing may use the database until `init`.
 pub fn close() -> ReentrantMutexGuard<'static, Connection> {
     let guard = db().lock();

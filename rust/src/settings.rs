@@ -139,12 +139,19 @@ fn read_email(saved: &Obj) -> Obj {
 }
 
 fn read_notification(saved: &Obj) -> Obj {
+    let read_one = |n: &Value| {
+        json!({
+            "id": n.g("id"), "libraryId": n.opt("libraryId"), "eventName": n.g("eventName"), "urls": n.arr("urls"), "titleTemplate": n.s("titleTemplate"), "bodyTemplate": n.s("bodyTemplate"),
+            "enabled": n.b("enabled"), "type": n.opt("type").unwrap_or("info"), "lastFiredAt": if n.b("lastFiredAt") { n["lastFiredAt"].clone() } else { Value::Null },
+            "lastAttemptFailed": n.b("lastAttemptFailed"), "numConsecutiveFailedAttempts": n.i("numConsecutiveFailedAttempts"), "numTimesFired": n.i("numTimesFired"), "createdAt": n.g("createdAt")
+        })
+    };
     let or = |key: &str, default: i64| if saved.b(key) { saved[key].clone() } else { default.into() };
     obj(json!({
         "id": "notification-settings",
         "appriseType": if saved.is_empty() { json!("api") } else { saved.g("appriseType").clone() },
         "appriseApiUrl": saved.opt("appriseApiUrl"),
-        "notifications": saved.arr("notifications"),
+        "notifications": saved.arr("notifications").iter().map(read_one).collect::<Vec<_>>(),
         "maxFailedAttempts": or("maxFailedAttempts", 5),
         "maxNotificationQueue": or("maxNotificationQueue", 20),
         "notificationDelay": or("notificationDelay", 1000),
@@ -259,9 +266,4 @@ pub fn can_use_device(device: &Value, user: &crate::users::User) -> bool {
         "specificUsers" => device.arr("users").iter().any(|id| id == user.id()),
         _ => false,
     }
-}
-
-#[allow(dead_code)]
-pub fn is_set(value: &Value) -> bool {
-    truthy(value)
 }

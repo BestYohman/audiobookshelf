@@ -21,6 +21,7 @@ pub type Res = Result<Response<Body>, Fail>;
 pub enum Fail {
     Code(u16),
     Text(u16, String),
+    Json(u16, Value),
     Error(anyhow::Error),
 }
 
@@ -419,6 +420,7 @@ pub async fn handle(routes: Arc<Routes>, request: axum::http::Request<Body>, rem
             Ok(response) => response,
             Err(Fail::Code(n)) => code(n).unwrap_or_default(),
             Err(Fail::Text(n, message)) => text(n, message).unwrap_or_default(),
+            Err(Fail::Json(n, body)) => json_code(n, body).unwrap_or_default(),
             Err(Fail::Error(err)) => {
                 error!("[Server] {what} failed: {err:#}");
                 code(500).unwrap_or_default()

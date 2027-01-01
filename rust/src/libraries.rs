@@ -516,15 +516,7 @@ pub async fn one_series(req: Req) -> Res {
     if books.is_empty() {
         return code(404);
     }
-    let mut out = library::series_json(&series);
-    let include = include_of(&req);
-    if include.iter().any(|i| i == "progress") {
-        out["progress"] = series_progress(req.user().id(), &books)?;
-    }
-    if include.iter().any(|i| i == "rssfeed") {
-        out["rssFeed"] = feeds::minified_of(series.s("id"))?.unwrap_or_default();
-    }
-    json(out)
+    json(crate::authors::series_json(&req, &series, &books)?)
 }
 
 /// `books`: "id" of the item and "mediaId"

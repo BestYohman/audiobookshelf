@@ -1,7 +1,7 @@
 //! The three groups of settings that are kept in the database.
 use crate::cfg::{self, env, metadata_path};
 use crate::db::db;
-use crate::json::{obj, to_f64, truthy, Obj, J};
+use crate::json::{obj, to_f64, Obj, J};
 use crate::{html, info, log};
 use anyhow::Result;
 use parking_lot::RwLock;

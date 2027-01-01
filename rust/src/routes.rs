@@ -2,7 +2,7 @@
 use crate::db::db;
 use crate::http::{code, json, ok, Req, Res, Routes};
 use crate::json::J;
-use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, find, info, items, libraries, misc, notifications, playback, podcasts, settings, share, stats, stream, tools, users, warn};
+use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, find, info, items, libraries, misc, notifications, oidc, playback, podcasts, settings, share, stats, stream, tools, users, warn};
 use axum::http::Method;
 use serde_json::json;
 
@@ -57,6 +57,7 @@ pub fn all() -> Routes {
     r.open(Method::POST, "/logout", auth::logout);
     r.open(Method::POST, "/auth/refresh", auth::refresh);
     r.open(get.clone(), "/auth/openid", auth::openid_start);
+    r.open(get.clone(), "/auth/openid/mobile-redirect", oidc::mobile_redirect);
     r.open(get.clone(), "/auth/openid/callback", auth::openid_callback);
     r.get("/auth/openid/config", auth::openid_config);
 

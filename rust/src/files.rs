@@ -116,9 +116,6 @@ pub struct Found {
 }
 
 impl Found {
-    pub fn name(&self) -> &str {
-        basename(&self.path)
-    }
     /// The folder, relative, or empty
     pub fn dir(&self) -> &str {
         self.path.rfind('/').map_or("", |i| &self.path[..i])

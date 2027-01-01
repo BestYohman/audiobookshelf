@@ -70,9 +70,6 @@ impl Task {
     pub fn set(&mut self, key: &str, value: Value) {
         self.data["data"][key] = value;
     }
-    pub fn get(&self, key: &str) -> Value {
-        self.data["data"].g(key).clone()
-    }
 
     fn end(mut self) {
         self.data["isFinished"] = true.into();

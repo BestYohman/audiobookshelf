@@ -4,7 +4,7 @@ use crate::http::{attachment, code, content, fail, json, ok, text, Fail, Req, Re
 use crate::json::{obj, to_f64, Obj, J};
 use crate::query::{self, Wanted};
 use crate::util::{self, decode_filter, natural_cmp};
-use crate::{collections, cron, error, feeds, files, find, info, items, library, p, podcasts, scan, settings, socket, watch};
+use crate::{collections, cron, error, files, find, info, items, library, p, podcasts, scan, settings, socket, watch};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 

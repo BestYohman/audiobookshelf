@@ -1,6 +1,6 @@
 //! The same SQLite database as the original, so both can open it.
 use crate::json::{num, Obj, J};
-use crate::{cfg::cfg, error, info};
+use crate::{cfg::cfg, error, info, warn};
 use anyhow::{bail, Context, Result};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::functions::FunctionFlags;
@@ -421,23 +421,49 @@ pub fn path() -> String {
     format!("{}/absdatabase.sqlite", cfg().config.trim_end_matches('/'))
 }
 
-const SCHEMA: &str = include_str!("../schema.sql");
-
 /// Opens the database, and makes a new one if there is none
 pub fn init() -> Result<()> {
     let path = path();
-    let is_new = !std::path::Path::new(&path).exists() || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0;
+    let is_new = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0;
     info!("[Database] Initializing db at \"{path}\"");
-    let mut db = Db::open(&path)?;
     if is_new {
+        let before = format!("{}/users/data", cfg().config.trim_end_matches('/'));
+        anyhow::ensure!(!std::path::Path::new(&before).exists(), "\"{before}\" is from a version before 2.0. Start Audiobookshelf 2.39.1 once, it brings the data into the new form");
         info!("[Database] absdatabase.sqlite not found at {path}. A new one is made");
-        db.lock().execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;")).context("Failed to make the database")?;
-        db.exec("INSERT INTO migrationsMeta (key, value) VALUES ('version', ?), ('maxVersion', ?)", p![crate::cfg::VERSION, crate::cfg::VERSION])?;
+        let conn = Connection::open(&path).with_context(|| format!("Failed to make the database {path}"))?;
+        conn.execute_batch(&format!("BEGIN; {} COMMIT;", crate::migrate::SCHEMA)).context("Failed to make the database")?;
+        conn.execute("INSERT INTO migrationsMeta (key, value) VALUES ('version', ?1), ('maxVersion', ?1)", [crate::migrate::FORM_VERSION])?;
     } else {
-        crate::migrate::run(&db).context("Failed to update the database")?;
+        crate::migrate::run(&path).context("Failed to update the database")?;
     }
+    let mut db = Db::open(&path)?;
     db.read_tables()?;
     *slot().write() = Some(Box::leak(Box::new(db)));
+    clean_up()
+}
+
+/// Entries that do not belong to anything
+fn clean_up() -> Result<()> {
+    let steps = [
+        ("podcasts without an item", "DELETE FROM podcasts WHERE NOT EXISTS (SELECT 1 FROM libraryItems li WHERE li.mediaId = podcasts.id)"),
+        ("books without an item", "DELETE FROM books WHERE NOT EXISTS (SELECT 1 FROM libraryItems li WHERE li.mediaId = books.id)"),
+        ("items without a book or podcast", "DELETE FROM libraryItems WHERE mediaId IS NULL OR NOT (EXISTS (SELECT 1 FROM books b WHERE b.id = mediaId) OR EXISTS (SELECT 1 FROM podcasts p WHERE p.id = mediaId))"),
+        ("entries of playlists", "DELETE FROM playlistMediaItems WHERE NOT (EXISTS (SELECT 1 FROM books b WHERE b.id = mediaItemId) OR EXISTS (SELECT 1 FROM podcastEpisodes e WHERE e.id = mediaItemId))"),
+        ("entries of collections", "DELETE FROM collectionBooks WHERE NOT EXISTS (SELECT 1 FROM books b WHERE b.id = bookId)"),
+        ("series without books", "DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM bookSeries bs WHERE bs.seriesId = series.id)"),
+        ("sessions of 3 seconds or less", "DELETE FROM playbackSessions WHERE timeListening <= 3"),
+        (
+            "double entries for progress",
+            "DELETE FROM mediaProgresses WHERE EXISTS (SELECT 1 FROM mediaProgresses o WHERE o.mediaItemId = mediaProgresses.mediaItemId AND o.userId = mediaProgresses.userId \
+             AND (o.updatedAt > mediaProgresses.updatedAt OR (o.updatedAt = mediaProgresses.updatedAt AND o.id < mediaProgresses.id)))",
+        ),
+    ];
+    for (what, sql) in steps {
+        let count = db().exec(sql, p![])?;
+        if count > 0 {
+            warn!("[Database] Removed {count} {what}");
+        }
+    }
     Ok(())
 }
 

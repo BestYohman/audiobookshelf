@@ -1,6 +1,6 @@
 //! Requests, answers and the list of addresses. Answers have the same form as those of the original.
 use crate::cfg::cfg;
-use crate::json::{truthy, J};
+use crate::json::J;
 use crate::users::User;
 use crate::{auth, error, settings, util};
 use axum::body::Body;
@@ -8,7 +8,6 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, S
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt};
-use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -40,7 +39,6 @@ pub struct Req {
     /// Without the base path
     pub path: String,
     /// As the browser sent it
-    pub original_url: String,
     pub params: HashMap<&'static str, String>,
     pub query: HashMap<String, String>,
     pub headers: HeaderMap,
@@ -457,7 +455,6 @@ async fn route(routes: Arc<Routes>, request: axum::http::Request<Body>, remote: 
         return crate::pages::serve(&parts.method, &path, parts.uri.path_and_query().map_or("", |p| p.as_str()), &parts.headers);
     };
     let mut req = Req {
-        original_url: parts.uri.path_and_query().map_or(String::new(), |p| p.to_string()),
         params,
         query: parse_query(parts.uri.query().unwrap_or("")),
         cookies: parse_cookies(&parts.headers),
@@ -492,20 +489,6 @@ async fn route(routes: Arc<Routes>, request: axum::http::Request<Body>, remote: 
         *req.stream.get_mut() = Some(body);
     }
     (route.handler)(req).await
-}
-
-/// A field of a request that has to be text
-pub fn need_text<'a>(body: &'a Value, key: &str) -> Result<&'a str, Fail> {
-    body.opt(key).ok_or_else(|| Fail::Text(400, format!("Invalid {key}")))
-}
-
-#[allow(dead_code)]
-pub fn is_true(value: &Value) -> bool {
-    truthy(value)
-}
-
-pub async fn collect(body: Body) -> Result<Bytes, Fail> {
-    Ok(body.collect().await?.to_bytes())
 }
 
 #[cfg(test)]

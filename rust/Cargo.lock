@@ -88,7 +88,6 @@ dependencies = [
  "chrono",
  "croner",
  "futures-util",
- "http-body-util",
  "iana-time-zone",
  "jsonwebtoken",
  "lettre",

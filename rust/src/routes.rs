@@ -2,7 +2,7 @@
 use crate::db::db;
 use crate::http::{code, json, ok, Req, Res, Routes};
 use crate::json::J;
-use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, find, info, items, libraries, misc, notifications, playback, podcasts, settings, share, stats, stream, users, warn};
+use crate::{accounts, auth, authors, backups, cfg, collections, covers, custom_providers, emails, feeds, find, info, items, libraries, misc, notifications, playback, podcasts, settings, share, stats, stream, tools, users, warn};
 use axum::http::Method;
 use serde_json::json;
 
@@ -257,6 +257,11 @@ pub fn all() -> Routes {
     r.get("/api/search/authors", find::author);
     r.get("/api/search/chapters", find::chapters);
     r.get("/api/search/providers", find::all_providers);
+
+    r.post("/api/tools/item/:id/encode-m4b", tools::encode_m4b);
+    r.delete("/api/tools/item/:id/encode-m4b", tools::cancel_m4b);
+    r.post("/api/tools/item/:id/embed-metadata", tools::embed_metadata);
+    r.post("/api/tools/batch/embed-metadata", tools::batch_embed);
 
     r.post("/api/cache/purge", misc::purge_cache);
     r.post("/api/cache/items/purge", misc::purge_items_cache);

@@ -164,7 +164,9 @@ fn add_downloads(item: &Obj, episodes: &[Value], automatic: bool) {
 
 /// Downloads until nothing waits any more
 async fn work() {
-    while let Some(mut download) = QUEUE.lock().current.clone() {
+    loop {
+        let next = QUEUE.lock().current.clone();
+        let Some(mut download) = next else { break };
         download.started_at = Some(now());
         if files::exists(&download.target()) {
             download.with_id = true;

@@ -77,6 +77,10 @@ pub fn parse(xml: &str) -> Option<Node> {
                 let text = String::from_utf8_lossy(&text).into_owned();
                 stack.last_mut()?.text.push_str(&crate::html::decode_entities(&text));
             }
+            Ok(Event::GeneralRef(name)) => {
+                let text = format!("&{};", String::from_utf8_lossy(&name));
+                stack.last_mut()?.text.push_str(&crate::html::decode_entities(&text));
+            }
             Ok(Event::CData(text)) => {
                 let text = String::from_utf8_lossy(&text).into_owned();
                 stack.last_mut()?.text.push_str(&text);

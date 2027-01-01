@@ -158,9 +158,13 @@ pub async fn examine(is_book: bool, file: &Value, found: &Obj) -> Option<Value> 
 
 /// Examines many files, a few at a time
 pub async fn examine_all(is_book: bool, files: &[Value], found: &Obj) -> Vec<Value> {
-    use futures_util::StreamExt;
     let at_once = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 8);
-    futures_util::stream::iter(files.iter().map(|f| examine(is_book, f, found))).buffered(at_once).filter_map(|f| async { f }).collect().await
+    let mut out = vec![];
+    for few in files.chunks(at_once) {
+        let jobs: Vec<_> = few.iter().map(|f| examine(is_book, f, found)).collect();
+        out.extend(futures_util::future::join_all(jobs).await.into_iter().flatten());
+    }
+    out
 }
 
 /// A file that was changed: the new values, but what the user has set stays. Returns if something is different.

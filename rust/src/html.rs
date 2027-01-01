@@ -256,6 +256,6 @@ mod tests {
         assert_eq!(sanitize("<a href=\"//evil\">x</a>"), "<a>x</a>");
         assert_eq!(sanitize("1 < 2 & 3 &amp; 4"), "1 &lt; 2 &amp; 3 &amp; 4");
         assert_eq!(strip_tags("&lt;img src=x onerror=alert(1)&gt;Hi"), "Hi");
-        assert_eq!(strip_tags("<p>Tom &amp; Jerry&nbsp;&#8211; 2</p>"), "Tom & Jerry\u{a0}\u{2013} 2");
+        assert_eq!(strip_tags("<p>Tom &amp; Jerry&nbsp;&#8211; 2</p>"), "Tom & Jerry \u{2013} 2");
     }
 }

@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -52,7 +52,7 @@ pub struct Req {
     /// JSON and form fields
     pub body: Value,
     /// Other content, not read yet
-    pub stream: Option<Body>,
+    pub stream: parking_lot::Mutex<Option<Body>>,
     user: Option<Arc<User>>,
 }
 
@@ -413,7 +413,9 @@ pub async fn handle(routes: Arc<Routes>, request: axum::http::Request<Body>, rem
         code(200).unwrap_or_default()
     } else {
         let what = format!("{} {path}", request.method());
-        match route(routes, request, remote).await {
+        // A problem in one answer must not end the connection
+        let answer = std::panic::AssertUnwindSafe(route(routes, request, remote)).catch_unwind().await;
+        match answer.unwrap_or_else(|_| fail(500, "Internal Server Error")) {
             Ok(response) => response,
             Err(Fail::Code(n)) => code(n).unwrap_or_default(),
             Err(Fail::Text(n, message)) => text(n, message).unwrap_or_default(),
@@ -462,7 +464,7 @@ async fn route(routes: Arc<Routes>, request: axum::http::Request<Body>, remote: 
         origin,
         secure,
         body: Value::Object(Map::new()),
-        stream: None,
+        stream: parking_lot::Mutex::new(None),
         user: None,
         method: parts.method,
         path,
@@ -485,7 +487,7 @@ async fn route(routes: Arc<Routes>, request: axum::http::Request<Body>, remote: 
         let bytes = read_all(body, 5 * 1024 * 1024).await?;
         req.body = Value::Object(url::form_urlencoded::parse(&bytes).map(|(k, v)| (k.into_owned(), Value::from(v.into_owned()))).collect());
     } else {
-        req.stream = Some(body);
+        *req.stream.get_mut() = Some(body);
     }
     (route.handler)(req).await
 }

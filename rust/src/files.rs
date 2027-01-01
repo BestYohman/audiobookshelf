@@ -7,7 +7,6 @@ use crate::{debug, error, warn};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use bytes::Bytes;
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
@@ -315,7 +314,7 @@ pub fn clean_temp_dir() {
 pub async fn read_form(req: &mut Req) -> Result<(Value, Vec<Upload>), Fail> {
     let bad = |_| Fail::Code(400);
     let boundary = multer::parse_boundary(req.header("content-type")).map_err(bad)?;
-    let body = req.stream.take().ok_or(Fail::Code(400))?;
+    let body = req.stream.get_mut().take().ok_or(Fail::Code(400))?;
     let mut form = multer::Multipart::new(body.into_data_stream(), boundary);
     let mut fields = crate::json::Obj::new();
     let mut files = vec![];

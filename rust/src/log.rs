@@ -1,5 +1,6 @@
 //! Log lines go to the console, to one file a day, and to admins that have the log page open.
 use crate::cfg::{env, metadata_path};
+use crate::json::J;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom, Write};

@@ -411,7 +411,7 @@ fn apply_progress(before: Obj, payload: &Obj) -> Result<Obj> {
         db().update("mediaProgresses", &id, changes)?;
     }
     if payload.b("lastUpdate") {
-        let time = to_f64(&payload["lastUpdate"]).map(|v| v as i64).or_else(|| crate::db::parse_date(payload.s("lastUpdate")));
+        let time = to_f64(&payload["lastUpdate"]).map(|v| v as i64).or_else(|| crate::db::foreign_date(payload.s("lastUpdate")));
         match time {
             Some(time) => db().update_silent("mediaProgresses", &id, obj(json!({ "updatedAt": time })))?,
             None => {

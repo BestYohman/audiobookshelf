@@ -134,6 +134,16 @@ pub fn parse_date(text: &str) -> Option<i64> {
     NaiveDate::parse_from_str(text, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|d| d.and_utc().timestamp_millis())
 }
 
+/// A date in words of others. Without a time zone it is the time of this computer, as in JavaScript.
+pub fn foreign_date(text: &str) -> Option<i64> {
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(date) = chrono::NaiveDateTime::parse_from_str(text.trim(), format) {
+            return date.and_local_timezone(chrono::Local).earliest().map(|d| d.timestamp_millis());
+        }
+    }
+    parse_date(text)
+}
+
 fn to_sql(value: &Value, kind: Kind) -> Sql {
     match (kind, value) {
         (_, Value::Null) => Sql::Null,

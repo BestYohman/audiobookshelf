@@ -189,7 +189,11 @@ pub async fn update_auth_settings(req: Req) -> Res {
         return text(400, "Invalid auth settings update object");
     }
     let address = Regex::new(r"(?i)^\w+://[\w.-]+(/[\w./-]*)*$")?;
-    let current = settings::authentication();
+    let mut current = settings::authentication();
+    // It is left out as long as nobody has chosen it
+    if let Some(current) = current.as_object_mut() {
+        current.entry("authOpenIDSubfolderForRedirectURLs").or_insert(Value::Null);
+    }
     let mut set = Obj::new();
     for (key, old) in current.as_object().into_iter().flatten() {
         let Some(new) = req.body.get(key) else { continue };

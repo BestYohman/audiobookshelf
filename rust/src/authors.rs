@@ -39,6 +39,7 @@ pub async fn one(req: Req) -> Res {
         let filter = format!("authors.{}", base64::engine::general_purpose::STANDARD.encode(author.s("id")));
         let wanted = Wanted { filter: &filter, sort: "addedAt", desc: true, ..Default::default() };
         let (found, _) = query::books(author.s("libraryId"), req.user(), &wanted)?;
+        let found = library::light_items_by_id(&found.iter().map(|i| i.str("id")).collect::<Vec<_>>())?;
         if has("series") {
             let mut all: Vec<Value> = vec![];
             for item in &found {

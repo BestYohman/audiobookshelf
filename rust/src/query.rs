@@ -394,6 +394,9 @@ fn episodes(library_id: &str, user: &User, what: &str, limit: i64) -> Result<(Ve
 
 /// The newest episodes that are not finished yet
 pub fn recent_episodes(user: &User, library_id: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
+    if limit == 0 {
+        return Ok(vec![]);
+    }
     let mut w = Where::default();
     w.and("li.libraryId = ?", p![library_id]).and("mp.isFinished IS NULL OR mp.isFinished = 0", p![]);
     add(&mut w, allowed(user, "p"));

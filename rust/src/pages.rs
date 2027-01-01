@@ -47,6 +47,10 @@ fn send(file: EmbeddedFile, name: &str, headers: &HeaderMap, method: &Method) ->
 
 pub fn serve(method: &Method, path: &str, original: &str, headers: &HeaderMap) -> Res {
     if method == Method::GET || method == Method::HEAD {
+        let (before, query) = original.split_once('?').map_or((original, String::new()), |(p, q)| (p, format!("?{q}")));
+        if before == cfg().base && !before.is_empty() {
+            return redirect(301, &format!("{before}/{query}"));
+        }
         let name = util::decode_uri(path.trim_start_matches('/'));
         if !name.is_empty() && !name.ends_with('/') {
             if let Some(file) = Files::get(&name) {
@@ -58,7 +62,6 @@ pub fn serve(method: &Method, path: &str, original: &str, headers: &HeaderMap) -
             if name.is_empty() || name.ends_with('/') {
                 return send(file, &index, headers, method);
             }
-            let (before, query) = original.split_once('?').map_or((original, String::new()), |(p, q)| (p, format!("?{q}")));
             return redirect(301, &format!("{before}/{query}"));
         }
         if is_dynamic(path) {

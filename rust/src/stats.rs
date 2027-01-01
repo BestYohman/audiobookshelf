@@ -68,8 +68,15 @@ fn between(column: &str) -> String {
     format!("{column} >= ? AND {column} < ?")
 }
 
+/// The first moment of a year on the clock of this computer
+fn start_of(year: i64) -> String {
+    use chrono::TimeZone;
+    let ms = chrono::Local.with_ymd_and_hms(year as i32, 1, 1, 0, 0, 0).earliest().map_or(0, |d| d.timestamp_millis());
+    crate::db::sql_date(ms)
+}
+
 fn bounds(year: i64) -> Vec<Sql> {
-    p![format!("{year}-01-01"), format!("{}-01-01", year + 1)]
+    p![start_of(year), start_of(year + 1)]
 }
 
 #[derive(Default)]
@@ -176,7 +183,7 @@ pub async fn admin_year(req: Req) -> Res {
     let all = db()
         .one(
             "SELECT SUM(li.size) AS size, SUM(b.duration) AS duration, COUNT(*) AS count FROM libraryItems li, books b WHERE b.id = li.mediaId AND li.mediaType = 'book' AND li.createdAt < ?",
-            p![format!("{}-01-01", year + 1)],
+            p![start_of(year + 1)],
         )?
         .unwrap_or_default();
     let authors = db().count(&format!("SELECT COUNT(*) FROM authors WHERE {}", between("createdAt")), bounds(year))?;

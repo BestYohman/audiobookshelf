@@ -303,7 +303,13 @@ pub fn set_series(book: &Value, wanted: &[Value], library_id: &str) -> Result<Li
         let sequence = entry["sequence"].as_str();
         let series_id = match book.arr("series").iter().find(|s| same_name(s, entry)) {
             Some(series) => series.str("id"),
-            None => library::find_or_create_series(entry.s("name"), library_id)?.0.str("id"),
+            None => {
+                let (series, is_new) = library::find_or_create_series(entry.s("name"), library_id)?;
+                if is_new {
+                    socket::emit_library("series_added", library::series_json(&series), library_id);
+                }
+                series.str("id")
+            }
         };
         match db().one("SELECT id, sequence FROM bookSeries WHERE bookId = ? AND seriesId = ?", p![book_id, &series_id])? {
             Some(link) if link["sequence"].as_str() == sequence => {}

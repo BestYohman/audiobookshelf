@@ -170,11 +170,10 @@ fn choose_ebook(files: &[Value], settings: &Value) -> Option<Value> {
     }
     let ebooks: Vec<&Value> = files.iter().filter(|f| kind_of(f) == "ebook").collect();
     let format = |f: &Value| format_of(&format!("x{}", f.g("metadata").s("ext")));
-    let mut chosen = (*ebooks.iter().find(|f| format(f) == "epub").or(ebooks.first())?).clone();
-    chosen["ebookFormat"] = format(&chosen).into();
-    if let Some(chosen) = chosen.as_object_mut() {
-        chosen.remove("isSupplementary");
-    }
+    let file = ebooks.iter().find(|f| format(f) == "epub").or(ebooks.first())?;
+    let mut chosen = library::library_file_json(file);
+    chosen["isSupplementary"] = Value::Null;
+    chosen["ebookFormat"] = format(file).into();
     Some(chosen)
 }
 

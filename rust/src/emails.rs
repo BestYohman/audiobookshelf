@@ -67,7 +67,7 @@ fn transport() -> Result<AsyncSmtpTransport<Tokio1Executor>> {
 /// The address of the sender can have a name: "Books <books@example.com>"
 fn message(to: &str, subject: &str) -> Result<lettre::message::MessageBuilder> {
     let from: Mailbox = settings::email().s("fromAddress").parse().context("Invalid address of the sender")?;
-    let mut message = Message::builder().from(from).subject(subject);
+    let mut message = Message::builder().from(from).subject(subject).message_id(None);
     for address in to.split(',').map(str::trim).filter(|a| !a.is_empty()) {
         message = message.to(address.parse().with_context(|| format!("Invalid address \"{address}\""))?);
     }

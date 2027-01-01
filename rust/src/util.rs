@@ -291,7 +291,8 @@ pub fn file_type(format: &str) -> &'static str {
 
 /// The time zone of this computer, such as "America/New_York"
 pub fn time_zone() -> String {
-    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())
+    let chosen = std::env::var("TZ").ok().filter(|tz| tz.contains('/') || tz == "UTC");
+    chosen.or_else(|| iana_time_zone::get_timezone().ok()).unwrap_or_else(|| "UTC".into())
 }
 
 /// Text in a web address

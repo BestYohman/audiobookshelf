@@ -310,7 +310,8 @@ async fn fantlab(title: &str, author: &str) -> Vec<Value> {
     const NOT_BOOKS: &[i64] = &[7, 11, 12, 22, 23, 24, 25, 26, 46, 47, 49, 51, 52, 55, 56, 57];
     const ADDRESS: &str = "https://api.fantlab.ru";
     let text = format!("{title} {author}");
-    let found = get("FantLab", &format!("{ADDRESS}/search-works"), &[("q", text.trim()), ("page", "1"), ("onlymatches", "1")]).await.unwrap_or_default();
+    let text = url::form_urlencoded::byte_serialize(text.trim().as_bytes()).collect::<String>().replace('+', "%20");
+    let found = get("FantLab", &format!("{ADDRESS}/search-works?q={text}&page=1&onlymatches=1"), &[]).await.unwrap_or_default();
     let result = |id: Value| async move {
         let work = get("FantLab", &format!("{ADDRESS}/work/{id}/extended"), &[]).await.filter(Value::is_object)?;
         let editions = ["30", "10"].iter().find_map(|kind| Some(work.g("editions_blocks").g(kind)).filter(|e| !e.is_null()));

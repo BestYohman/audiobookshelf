@@ -126,6 +126,11 @@ pub fn light_items_by_id(ids: &[String]) -> Result<Vec<Obj>> {
         if !books.is_empty() {
             let mut found = db().all(&format!("SELECT {LIGHT_BOOK} FROM books b WHERE b.id IN ({})", marks(books.len())), list(&books))?;
             add_people(&mut found.iter_mut().collect::<Vec<_>>())?;
+            for book in &mut found {
+                // A column that is worked out has no type, so it arrives as text
+                let files = serde_json::from_str(book.s("files")).unwrap_or_default();
+                book.insert("files".into(), files);
+            }
             media.extend(found.into_iter().map(|m| (m.str("id"), m)));
         }
         if !podcasts.is_empty() {
@@ -214,6 +219,11 @@ pub fn media_size(media: &Value) -> f64 {
 
 // The forms in which items are sent
 
+/// 0 means "never"
+fn or_null(value: &Value) -> Value {
+    if truthy(value) { value.clone() } else { Value::Null }
+}
+
 fn with_list(media: &Value, key: &str) -> Value {
     media.arr(key).to_vec().into()
 }
@@ -264,7 +274,7 @@ pub fn media_minified(media: &Value, podcast: bool) -> Value {
         let count = media.get("episodeCount").cloned().unwrap_or_else(|| media.arr("podcastEpisodes").len().into());
         return json!({
             "id": media["id"], "metadata": podcast_metadata(media, true), "coverPath": media.g("coverPath"), "tags": with_list(media, "tags"), "numEpisodes": count,
-            "autoDownloadEpisodes": media.g("autoDownloadEpisodes"), "autoDownloadSchedule": media.g("autoDownloadSchedule"), "lastEpisodeCheck": media.g("lastEpisodeCheck"),
+            "autoDownloadEpisodes": media.g("autoDownloadEpisodes"), "autoDownloadSchedule": media.g("autoDownloadSchedule"), "lastEpisodeCheck": or_null(media.g("lastEpisodeCheck")),
             "maxEpisodesToKeep": media.g("maxEpisodesToKeep"), "maxNewEpisodesToDownload": media.g("maxNewEpisodesToDownload"), "size": num(media_size(media))
         });
     }
@@ -381,7 +391,7 @@ pub fn full_json(item: &Obj) -> Value {
         json!({
             "id": media["id"], "libraryItemId": id, "metadata": podcast_metadata(media, false), "coverPath": media.g("coverPath"), "tags": with_list(media, "tags"),
             "episodes": media.arr("podcastEpisodes").iter().map(|e| episode_json(e, id)).collect::<Vec<_>>(), "autoDownloadEpisodes": media.g("autoDownloadEpisodes"),
-            "autoDownloadSchedule": media.g("autoDownloadSchedule"), "lastEpisodeCheck": media.g("lastEpisodeCheck"), "maxEpisodesToKeep": media.g("maxEpisodesToKeep"),
+            "autoDownloadSchedule": media.g("autoDownloadSchedule"), "lastEpisodeCheck": or_null(media.g("lastEpisodeCheck")), "maxEpisodesToKeep": media.g("maxEpisodesToKeep"),
             "maxNewEpisodesToDownload": media.g("maxNewEpisodesToDownload")
         })
     } else {

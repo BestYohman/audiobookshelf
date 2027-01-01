@@ -373,10 +373,7 @@ fn client_ip(headers: &HeaderMap, remote: Option<SocketAddr>) -> String {
             return header_text(headers, name).to_string();
         }
     }
-    remote.map_or(String::new(), |addr| match addr.ip() {
-        std::net::IpAddr::V4(ip) => format!("::ffff:{ip}"),
-        ip => ip.to_string(),
-    })
+    remote.map_or(String::new(), |addr| addr.ip().to_canonical().to_string())
 }
 
 pub async fn read_all(body: Body, limit: usize) -> Result<Bytes, Fail> {

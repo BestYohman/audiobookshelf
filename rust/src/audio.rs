@@ -1,5 +1,5 @@
 //! Looks into audio files, puts them in order, and reads book details and chapters from their tags.
-use crate::db::{now, parse_date};
+use crate::db::{now, foreign_date};
 use crate::json::{num, to_f64, Obj, J};
 use crate::scan::ScanLog;
 use crate::util::{audio_mime_type, basename, dirname, extname};
@@ -148,8 +148,8 @@ pub async fn examine(is_book: bool, file: &Value, found: &Obj) -> Option<Value> 
         "index": null, "ino": file.g("ino"), "metadata": meta, "addedAt": now(), "updatedAt": now(),
         "trackNumFromMeta": first_number(tags.opt("tagTrack")), "discNumFromMeta": first_number(tags.opt("tagDisc")), "trackNumFromFilename": track_in_name, "discNumFromFilename": disc_in_name,
         "manuallyVerified": false, "exclude": false, "error": null, "format": format_name, "duration": to_f64(format.g("duration")).map_or(Value::Null, num),
-        // Without any information the original takes 112 kbit
-        "bitRate": num(bit_rate(sound).unwrap_or(112000.0)), "language": tag(sound.g("tags"), &["language"]), "codec": sound.g("codec_name"), "timeBase": sound.g("time_base"),
+        // Without any information it is taken for 112 kbit
+        "bitRate": num(bit_rate(sound).or_else(|| to_f64(format.g("bit_rate")).filter(|v| *v > 0.0 && !sound.has("tags"))).unwrap_or(112000.0)), "language": tag(sound.g("tags"), &["language"]), "codec": sound.g("codec_name"), "timeBase": sound.g("time_base"),
         "channels": sound.g("channels"), "channelLayout": sound.opt("channel_layout").map(|l| l.split('(').next().unwrap_or("").to_string()), "chapters": chapters_of(&raw),
         "embeddedCoverArt": streams.iter().find(|s| s.s("codec_type") == "video").and_then(|s| s.opt("codec_name")), "metaTags": tags,
         "mimeType": audio_mime_type(file.g("metadata").s("ext")).unwrap_or("audio/mpeg")
@@ -320,10 +320,10 @@ pub fn episode_details(episode: &mut Obj, log: &mut ScanLog) {
 
 /// Dates in tags are often only a year or a year and a month
 pub fn parse_js_date(text: &str) -> Option<i64> {
-    parse_date(text).or_else(|| match text.len() {
-        4 => parse_date(&format!("{text}-01-01")),
-        7 => parse_date(&format!("{text}-01")),
-        8 if text.bytes().all(|b| b.is_ascii_digit()) => parse_date(&format!("{}-{}-{}", &text[..4], &text[4..6], &text[6..])),
+    foreign_date(text).or_else(|| match text.len() {
+        4 => foreign_date(&format!("{text}-01-01")),
+        7 => foreign_date(&format!("{text}-01")),
+        8 if text.bytes().all(|b| b.is_ascii_digit()) => foreign_date(&format!("{}-{}-{}", &text[..4], &text[4..6], &text[6..])),
         _ => None,
     })
 }

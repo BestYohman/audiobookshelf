@@ -36,6 +36,15 @@ impl Where {
     }
 }
 
+/// Tables of books and items for questions about many books. See `add_light_indexes` in db.rs
+pub const BOOKS: &str = "books b INDEXED BY books_light";
+pub const ITEMS: &str = "libraryItems li INDEXED BY library_items_light";
+
+/// Like those, with the short name `t` for the table of books or podcasts
+pub fn media_table(is_podcast: bool, t: &str) -> String {
+    if is_podcast { format!("podcasts {t}") } else { format!("books {t} INDEXED BY books_light") }
+}
+
 fn two_months_ago() -> String {
     sql_date(now() - 60 * 24 * 3600 * 1000)
 }
@@ -204,7 +213,7 @@ pub fn books(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<Obj>
     let sort = if group != "series" && wanted.sort == "sequence" { "media.metadata.title" } else { wanted.sort };
     let collapse = wanted.collapse && group != "series";
     let BookQuery { joins, join_params, mut filter, repeats } = book_query(library_id, user, &group, &value, sort, wanted.home);
-    let from = format!("FROM books b JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book'{joins}");
+    let from = format!("FROM {BOOKS} JOIN {ITEMS} ON li.mediaId = b.id AND li.mediaType = 'book'{joins}");
 
     // One book stands for its whole series
     let mut collapsed: HashMap<String, Obj> = HashMap::new();
@@ -330,7 +339,7 @@ pub fn podcasts(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<O
         "random" => "ORDER BY RANDOM()".into(),
         _ => String::new(),
     };
-    let from = "FROM podcasts p JOIN libraryItems li ON li.mediaId = p.id AND li.mediaType = 'podcast'";
+    let from = format!("FROM podcasts p JOIN {ITEMS} ON li.mediaId = p.id AND li.mediaType = 'podcast'");
     let count = db().count(&format!("SELECT COUNT(*) {from} WHERE {}", w.sql()), w.params.clone())?;
     let ids = db().texts(&format!("SELECT li.id {from} WHERE {} {order} {}", w.sql(), limits(wanted.limit, wanted.offset)), w.params.clone())?;
     let mut out = Vec::with_capacity(ids.len());
@@ -484,7 +493,7 @@ fn series_list(rows: Vec<Obj>, user: &User, with_feed: bool, people: bool) -> Re
     Ok(out)
 }
 
-const SERIES_BOOKS: &str = "SELECT COUNT(*) FROM bookSeries bs JOIN books b ON b.id = bs.bookId";
+const SERIES_BOOKS: &str = "SELECT COUNT(*) FROM bookSeries bs JOIN books b INDEXED BY books_light ON b.id = bs.bookId";
 
 /// Only series in which this user may see a book
 fn only_visible_series(w: &mut Where, user: &User, mut books: Where, library: &Obj) {
@@ -516,7 +525,7 @@ pub fn series(library: &Obj, user: &User, wanted: &Wanted) -> Result<(Vec<Value>
     }
     only_visible_series(&mut w, user, books, library);
     let dir = if wanted.desc { "DESC" } else { "ASC" };
-    let of_books = |what: &str| format!("(SELECT {what} FROM bookSeries bs JOIN books b ON b.id = bs.bookId WHERE bs.seriesId = s.id)");
+    let of_books = |what: &str| format!("(SELECT {what} FROM bookSeries bs JOIN {BOOKS} ON b.id = bs.bookId WHERE bs.seriesId = s.id)");
     let mut columns = "s.*".to_string();
     let order = match wanted.sort {
         "numBooks" => format!("ORDER BY {} {dir}", of_books("COUNT(*)")),
@@ -593,7 +602,7 @@ fn discover(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<Obj>,
     let mut params = p![user.id(), library_id];
     params.extend(may_see.params.clone());
     let first_books = format!(
-        "SELECT (SELECT bs.bookId FROM bookSeries bs JOIN books b ON b.id = bs.bookId WHERE bs.seriesId = s.id AND {} ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST LIMIT 1) AS book FROM series s \
+        "SELECT (SELECT bs.bookId FROM bookSeries bs JOIN {BOOKS} ON b.id = bs.bookId WHERE bs.seriesId = s.id AND {} ORDER BY CAST(bs.sequence AS FLOAT) ASC NULLS LAST LIMIT 1) AS book FROM series s \
          WHERE (SELECT COUNT(*) FROM bookSeries x JOIN mediaProgresses y ON y.mediaItemId = x.bookId AND y.userId = ? WHERE x.seriesId = s.id AND (y.isFinished = 1 OR y.currentTime > 0)) = 0 \
          AND s.libraryId = ? ORDER BY RANDOM() LIMIT {}",
         may_see.sql(),
@@ -603,7 +612,7 @@ fn discover(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<Obj>,
     first_params.extend(p![user.id(), library_id]);
     let firsts = db().texts(&first_books, first_params)?;
     let from = format!(
-        "FROM books b JOIN libraryItems li ON li.mediaId = b.id AND li.mediaType = 'book' LEFT JOIN mediaProgresses mp ON mp.mediaItemId = b.id AND mp.userId = ? WHERE li.libraryId = ? AND {} \
+        "FROM {BOOKS} JOIN {ITEMS} ON li.mediaId = b.id AND li.mediaType = 'book' LEFT JOIN mediaProgresses mp ON mp.mediaItemId = b.id AND mp.userId = ? WHERE li.libraryId = ? AND {} \
          AND (mp.isFinished IS NULL OR mp.isFinished = 0) AND (mp.currentTime IS NULL OR mp.currentTime = 0) \
          AND (NOT EXISTS (SELECT 1 FROM bookSeries bs WHERE bs.bookId = b.id) OR b.id IN (SELECT value FROM json_each(?)))",
         may_see.sql()
@@ -643,7 +652,7 @@ pub fn author_with_count(author: &Obj) -> Value {
 /// Authors with "numBooks", the number of their books that this user may see
 pub fn authors(library_id: &str, user: &User, since: Option<String>, need_books: bool, order: &str, limit: i64, offset: i64) -> Result<(Vec<Obj>, i64)> {
     let may_see = allowed(user, "b");
-    let number = format!("(SELECT COUNT(*) FROM bookAuthors ba JOIN books b ON b.id = ba.bookId WHERE ba.authorId = a.id AND {})", may_see.sql());
+    let number = format!("(SELECT COUNT(*) FROM bookAuthors ba JOIN {BOOKS} ON b.id = ba.bookId WHERE ba.authorId = a.id AND {})", may_see.sql());
     let mut w = Where::default();
     w.and("a.libraryId = ?", p![library_id]);
     if let Some(since) = since {
@@ -723,11 +732,12 @@ pub fn search(user: &User, library: &Obj, text: &str, limit: i64) -> Result<Valu
     let like = format!("%{text}%");
     let limited = limits(limit, 0);
     let is_podcast = library.s("mediaType") == "podcast";
-    let (table, t) = if is_podcast { ("podcasts", "p") } else { ("books", "b") };
+    let t = if is_podcast { "p" } else { "b" };
+    let table = media_table(is_podcast, t);
     let may_see = allowed(user, t);
     let values = |column: &str, count: &str, order: &str| -> Result<Vec<Value>> {
         let sql = format!(
-            "SELECT json_each.value AS name, COUNT(*) AS {count} FROM {table} {t}, libraryItems li, json_each({t}.{column}) WHERE json_valid({t}.{column}) AND {} AND {t}.id = li.mediaId AND li.libraryId = ? \
+            "SELECT json_each.value AS name, COUNT(*) AS {count} FROM {table}, {ITEMS}, json_each({t}.{column}) WHERE json_valid({t}.{column}) AND {} AND {t}.id = li.mediaId AND li.libraryId = ? \
              GROUP BY json_each.value {order} {limited}",
             matches("json_each.value", text)
         );
@@ -737,7 +747,7 @@ pub fn search(user: &User, library: &Obj, text: &str, limit: i64) -> Result<Valu
         let mut params = p![&like, &like, &like, &like, id];
         params.extend(may_see.params.clone());
         let sql = format!(
-            "SELECT li.id FROM {table} {t} JOIN libraryItems li ON li.mediaId = {t}.id WHERE ({} OR {} OR {t}.{} LIKE ? OR {t}.{} LIKE ?) AND li.libraryId = ? AND {} {limited}",
+            "SELECT li.id FROM {table} JOIN {ITEMS} ON li.mediaId = {t}.id WHERE ({} OR {} OR {t}.{} LIKE ? OR {t}.{} LIKE ?) AND li.libraryId = ? AND {} {limited}",
             matches(columns[0], text),
             matches(columns[1], text),
             exact[0],
@@ -797,8 +807,8 @@ pub fn search(user: &User, library: &Obj, text: &str, limit: i64) -> Result<Valu
 // Statistics and filters
 
 pub fn genres_with_count(library: &Obj) -> Result<Vec<Value>> {
-    let table = if library.s("mediaType") == "podcast" { "podcasts" } else { "books" };
-    let sql = format!("SELECT json_each.value AS genre, COUNT(*) AS count FROM {table} m, libraryItems li, json_each(m.genres) WHERE json_valid(m.genres) AND m.id = li.mediaId AND li.libraryId = ? GROUP BY json_each.value ORDER BY count DESC");
+    let table = media_table(library.s("mediaType") == "podcast", "m");
+    let sql = format!("SELECT json_each.value AS genre, COUNT(*) AS count FROM {table}, {ITEMS}, json_each(m.genres) WHERE json_valid(m.genres) AND m.id = li.mediaId AND li.libraryId = ? GROUP BY json_each.value ORDER BY count DESC");
     Ok(db().all(&sql, p![library.s("id")])?.into_iter().map(Value::Object).collect())
 }
 
@@ -828,17 +838,17 @@ pub fn library_stats(library: &Obj) -> Result<Obj> {
 pub fn filter_data(library: &Obj) -> Result<Value> {
     let id = library.s("id");
     let is_podcast = library.s("mediaType") == "podcast";
-    let table = if is_podcast { "podcasts" } else { "books" };
+    let table = media_table(is_podcast, "m");
     let sorted = |mut names: Vec<String>| {
         names.sort_by(|a, b| natural_cmp(a, b));
         names
     };
     let in_lists = |column: &str| -> Result<Vec<String>> {
-        let sql = format!("SELECT DISTINCT json_each.value FROM {table} m, libraryItems li, json_each(m.{column}) WHERE json_valid(m.{column}) AND m.id = li.mediaId AND li.libraryId = ?");
+        let sql = format!("SELECT DISTINCT json_each.value FROM {table}, {ITEMS}, json_each(m.{column}) WHERE json_valid(m.{column}) AND m.id = li.mediaId AND li.libraryId = ?");
         Ok(sorted(db().texts(&sql, p![id])?))
     };
     let single = |column: &str| -> Result<Vec<String>> {
-        Ok(sorted(db().texts(&format!("SELECT DISTINCT m.{column} FROM {table} m, libraryItems li WHERE m.{column} IS NOT NULL AND m.{column} != '' AND m.id = li.mediaId AND li.libraryId = ?"), p![id])?))
+        Ok(sorted(db().texts(&format!("SELECT DISTINCT m.{column} FROM {table}, {ITEMS} WHERE m.{column} IS NOT NULL AND m.{column} != '' AND m.id = li.mediaId AND li.libraryId = ?"), p![id])?))
     };
     let named = |table: &str| -> Result<Vec<Value>> {
         let mut rows = db().all(&format!("SELECT id, name FROM {table} WHERE libraryId = ?"), p![id])?;
@@ -848,7 +858,7 @@ pub fn filter_data(library: &Obj) -> Result<Value> {
         rows.sort_by(|a, b| natural_cmp(a.s("name"), b.s("name")));
         Ok(rows.into_iter().map(Value::Object).collect())
     };
-    let count = db().count(&format!("SELECT COUNT(*) FROM {table} m, libraryItems li WHERE m.id = li.mediaId AND li.libraryId = ?"), p![id])?;
+    let count = db().count(&format!("SELECT COUNT(*) FROM {table}, {ITEMS} WHERE m.id = li.mediaId AND li.libraryId = ?"), p![id])?;
     let mut out = json!({
         "authors": [], "genres": in_lists("genres")?, "tags": in_lists("tags")?, "series": [], "narrators": [], "languages": single("language")?, "publishers": [], "publishedDecades": [],
         "bookCount": 0, "authorCount": 0, "seriesCount": 0, "podcastCount": 0, "numIssues": 0, "loadedAt": now()
@@ -868,6 +878,6 @@ pub fn filter_data(library: &Obj) -> Result<Value> {
     decades.sort();
     decades.dedup();
     out["publishedDecades"] = decades.iter().map(i64::to_string).collect();
-    out["numIssues"] = db().count("SELECT COUNT(*) FROM libraryItems WHERE libraryId = ? AND (isMissing = 1 OR isInvalid = 1)", p![id])?.into();
+    out["numIssues"] = db().count(&format!("SELECT COUNT(*) FROM {ITEMS} WHERE libraryId = ? AND (isMissing = 1 OR isInvalid = 1)"), p![id])?.into();
     Ok(out)
 }

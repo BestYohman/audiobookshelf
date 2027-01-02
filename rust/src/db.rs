@@ -453,7 +453,38 @@ pub fn init() -> Result<()> {
     let mut db = Db::open(&path)?;
     db.read_tables()?;
     *slot().write() = Some(Box::leak(Box::new(db)));
+    add_light_indexes()?;
     clean_up()
+}
+
+/// The rows of books and items have long lists of files in the middle. Whatever comes after them can only be read by going
+/// through the whole list, which means the whole database for a question about all books. These indexes have the short
+/// columns once more, so such questions need only a few MB. SQLite keeps them up to date, and the original does not mind them.
+/// Lists use them with "INDEXED BY".
+fn add_light_indexes() -> Result<()> {
+    let indexes = [
+        (
+            "books_light",
+            "books (id, title, subtitle, publishedYear, publisher, language, isbn, asin, explicit, abridged, coverPath, duration, narrators, tags, genres, createdAt, updatedAt)",
+        ),
+        (
+            "library_items_light",
+            "libraryItems (libraryId, mediaId, mediaType, id, isMissing, isInvalid, size, title, titleIgnorePrefix, authorNamesFirstLast, authorNamesLastFirst, birthtime, mtime, createdAt)",
+        ),
+    ];
+    for (name, columns) in indexes {
+        let wanted = format!("CREATE INDEX {name} ON {columns}");
+        let present = db().one("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", p![name])?;
+        if present.as_ref().is_some_and(|row| row.s("sql") == wanted) {
+            continue;
+        }
+        info!("[Database] Adding the index {name}, which makes lists faster. This is done once");
+        if present.is_some() {
+            db().exec(&format!("DROP INDEX {name}"), p![])?;
+        }
+        db().exec(&wanted, p![]).context("An index for the lists can not be added. Is there enough space on the drive?")?;
+    }
+    Ok(())
 }
 
 /// Entries that do not belong to anything
@@ -507,6 +538,7 @@ pub fn restore(from: &str) -> Result<()> {
         }
     }
     info!("[Database] The content of the backup is in place");
+    add_light_indexes()?;
     clean_up()
 }
 

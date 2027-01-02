@@ -576,9 +576,9 @@ pub async fn stats(req: Req) -> Res {
     let may_see = query::allowed(req.user(), "m");
     let params = [p![id], may_see.params()].concat();
     let rows = |sql: String| -> Result<Vec<Value>> { Ok(db().all(&sql, params.clone())?.into_iter().map(Value::Object).collect()) };
-    let of_library = format!("JOIN libraryItems li ON li.mediaId = m.id WHERE li.libraryId = ? AND {}", may_see.sql());
-    let table = if is_podcast(&library) { "podcasts" } else { "books" };
-    let largest = rows(format!("SELECT li.id, m.title, li.size FROM {table} m {of_library} ORDER BY li.size DESC LIMIT 10"))?;
+    let of_library = format!("JOIN {} ON li.mediaId = m.id WHERE li.libraryId = ? AND {}", query::ITEMS, may_see.sql());
+    let table = query::media_table(is_podcast(&library), "m");
+    let largest = rows(format!("SELECT li.id, m.title, li.size FROM {table} {of_library} ORDER BY li.size DESC LIMIT 10"))?;
     let genres = query::genres_with_count(&library)?;
     let sums = query::library_stats(&library)?;
     let mut out = json!({
@@ -587,10 +587,10 @@ pub async fn stats(req: Req) -> Res {
     });
     if is_podcast(&library) {
         let duration = "(SELECT SUM(pe.audioFile->>'$.duration') FROM podcastEpisodes pe WHERE pe.podcastId = m.id)";
-        out["longestItems"] = rows(format!("SELECT li.id, m.title, {duration} AS duration FROM podcasts m {of_library} ORDER BY duration DESC LIMIT 10"))?.into();
+        out["longestItems"] = rows(format!("SELECT li.id, m.title, {duration} AS duration FROM {table} {of_library} ORDER BY duration DESC LIMIT 10"))?.into();
     } else {
         let books = if may_see.is_everything() { "1".to_string() } else { format!("ba.bookId IN (SELECT m.id FROM books m WHERE {})", may_see.sql()) };
-        out["longestItems"] = rows(format!("SELECT li.id, m.title, m.duration FROM books m {of_library} ORDER BY m.duration DESC LIMIT 10"))?.into();
+        out["longestItems"] = rows(format!("SELECT li.id, m.title, m.duration FROM {table} {of_library} ORDER BY m.duration DESC LIMIT 10"))?.into();
         out["totalAuthors"] = db().count("SELECT COUNT(*) FROM authors WHERE libraryId = ?", p![id])?.into();
         out["authorsWithCount"] = rows(format!("SELECT a.id, a.name, COUNT(*) AS count FROM bookAuthors ba JOIN authors a ON a.id = ba.authorId WHERE a.libraryId = ? AND {books} GROUP BY a.id ORDER BY count DESC LIMIT 10"))?.into();
     }
@@ -637,8 +637,8 @@ pub async fn narrators(req: Req) -> Res {
     use base64::Engine;
     let library = library_of(&req)?;
     let mut rows = db().all(
-        "SELECT json_each.value AS name, COUNT(*) AS numBooks FROM books b, libraryItems li, json_each(b.narrators) WHERE json_valid(b.narrators) AND json_each.type = 'text' AND b.id = li.mediaId AND li.libraryId = ? \
-         GROUP BY json_each.value",
+        &format!("SELECT json_each.value AS name, COUNT(*) AS numBooks FROM {}, {}, json_each(b.narrators) WHERE json_valid(b.narrators) AND json_each.type = 'text' AND b.id = li.mediaId AND li.libraryId = ? \
+         GROUP BY json_each.value", query::BOOKS, query::ITEMS),
         p![library.s("id")],
     )?;
     rows.sort_by(|a, b| natural_cmp(a.s("name"), b.s("name")));
@@ -656,7 +656,7 @@ fn change_narrator(req: &Req, new_name: Option<&str>) -> Res {
     let library = library_of(req)?;
     let name = decode_filter(req.p("narratorId"));
     let ids = db().all(
-        "SELECT li.id, b.id AS bookId, b.narrators FROM books b JOIN libraryItems li ON li.mediaId = b.id WHERE li.libraryId = ? AND EXISTS (SELECT 1 FROM json_each(b.narrators) WHERE json_each.value = ?)",
+        &format!("SELECT li.id, b.id AS bookId, b.narrators FROM {} JOIN {} ON li.mediaId = b.id WHERE li.libraryId = ? AND EXISTS (SELECT 1 FROM json_each(b.narrators) WHERE json_each.value = ?)", query::BOOKS, query::ITEMS),
         p![library.s("id"), &name],
     )?;
     let mut updated = vec![];

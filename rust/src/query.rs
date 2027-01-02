@@ -42,6 +42,8 @@ impl Where {
 pub const BOOKS: &str = "books b INDEXED BY books_light";
 pub const ITEMS: &str = "libraryItems li INDEXED BY library_items_light";
 
+const NO_ORDER: &str = "li.authorNamesFirstLast COLLATE NOCASE, li.rowid";
+
 /// Like those, with the short name `t` for the table of books or podcasts
 pub fn media_table(is_podcast: bool, t: &str) -> String {
     if is_podcast { format!("podcasts {t}") } else { format!("books {t} INDEXED BY books_light") }
@@ -290,8 +292,8 @@ pub fn books(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<Obj>
     if group == "series" && value != "no-series" && sort != "sequence" {
         order = format!("{order}{}CAST(fs.sequence AS FLOAT) ASC NULLS LAST", if order.is_empty() { "" } else { ", " });
     }
-    // Without a wish they come as they were added
-    let order = if order.is_empty() { "ORDER BY li.rowid".to_string() } else { format!("ORDER BY {order}") };
+    // Without a wish they come in the order of the index that the original happens to use
+    let order = if order.is_empty() { format!("ORDER BY {NO_ORDER}") } else { format!("ORDER BY {order}") };
     let mut params = join_params;
     params.extend(filter.params.clone());
     let count = db().count(&format!("SELECT COUNT(DISTINCT b.id) {from} WHERE {}", filter.sql()), params.clone())?;
@@ -340,7 +342,7 @@ pub fn podcasts(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<O
         "media.metadata.title" => format!("ORDER BY {} COLLATE NOCASE {dir}", title_column()),
         "media.numTracks" => format!("ORDER BY (SELECT COUNT(*) FROM podcastEpisodes pe WHERE pe.podcastId = p.id) {dir}"),
         "random" => "ORDER BY RANDOM()".into(),
-        _ => "ORDER BY li.rowid".into(),
+        _ => format!("ORDER BY {NO_ORDER}"),
     };
     let from = format!("FROM podcasts p JOIN {ITEMS} ON li.mediaId = p.id AND li.mediaType = 'podcast'");
     let count = db().count(&format!("SELECT COUNT(*) {from} WHERE {}", w.sql()), w.params.clone())?;

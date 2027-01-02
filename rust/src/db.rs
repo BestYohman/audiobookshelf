@@ -8,6 +8,7 @@ use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{params_from_iter, Connection, Row};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
@@ -266,6 +267,30 @@ impl Drop for Unfinished<'_> {
     }
 }
 
+/// Numbers that grow with every change, so that an answer can be used again as long as nothing has changed
+static BOOK_CHANGES: AtomicU64 = AtomicU64::new(0);
+static ALL_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// Changes of books, podcasts, authors and series
+pub fn book_changes() -> u64 {
+    BOOK_CHANGES.load(Ordering::SeqCst)
+}
+
+/// All changes that somebody can see in lists
+pub fn all_changes() -> u64 {
+    ALL_CHANGES.load(Ordering::SeqCst)
+}
+
+fn note_change(table: &str) {
+    // These are written all the time, and are in no list of books
+    if !matches!(table, "playbackSessions" | "sessions" | "devices") {
+        ALL_CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
+    if matches!(table, "books" | "podcasts" | "libraryItems" | "authors" | "series" | "bookAuthors" | "bookSeries") {
+        BOOK_CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 impl Db {
     fn open(path: &str) -> Result<Db> {
         let conn = Connection::open(path).with_context(|| format!("Failed to open the database {path}"))?;
@@ -279,6 +304,7 @@ impl Db {
             }
         }
         add_functions(&conn)?;
+        conn.update_hook(Some(|_, _: &str, table: &str, _| note_change(table)));
         Ok(Db { conn: ReentrantMutex::new(conn), tables: HashMap::new() })
     }
 
@@ -538,6 +564,7 @@ pub fn restore(from: &str) -> Result<()> {
         }
     }
     info!("[Database] The content of the backup is in place");
+    note_change("books");
     add_light_indexes()?;
     clean_up()
 }

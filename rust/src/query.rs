@@ -5,9 +5,11 @@ use crate::users::User;
 use crate::util::{decode_filter, natural_cmp};
 use crate::{feeds, library, p, settings, share};
 use anyhow::Result;
+use parking_lot::Mutex;
 use rusqlite::types::Value as Sql;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Conditions of a query, joined with AND
 #[derive(Default, Clone)]
@@ -288,7 +290,8 @@ pub fn books(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<Obj>
     if group == "series" && value != "no-series" && sort != "sequence" {
         order = format!("{order}{}CAST(fs.sequence AS FLOAT) ASC NULLS LAST", if order.is_empty() { "" } else { ", " });
     }
-    let order = if order.is_empty() { order } else { format!("ORDER BY {order}") };
+    // Without a wish they come as they were added
+    let order = if order.is_empty() { "ORDER BY li.rowid".to_string() } else { format!("ORDER BY {order}") };
     let mut params = join_params;
     params.extend(filter.params.clone());
     let count = db().count(&format!("SELECT COUNT(DISTINCT b.id) {from} WHERE {}", filter.sql()), params.clone())?;
@@ -337,7 +340,7 @@ pub fn podcasts(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<O
         "media.metadata.title" => format!("ORDER BY {} COLLATE NOCASE {dir}", title_column()),
         "media.numTracks" => format!("ORDER BY (SELECT COUNT(*) FROM podcastEpisodes pe WHERE pe.podcastId = p.id) {dir}"),
         "random" => "ORDER BY RANDOM()".into(),
-        _ => String::new(),
+        _ => "ORDER BY li.rowid".into(),
     };
     let from = format!("FROM podcasts p JOIN {ITEMS} ON li.mediaId = p.id AND li.mediaType = 'podcast'");
     let count = db().count(&format!("SELECT COUNT(*) {from} WHERE {}", w.sql()), w.params.clone())?;
@@ -659,7 +662,7 @@ pub fn authors(library_id: &str, user: &User, since: Option<String>, need_books:
         w.and("a.createdAt >= ?", p![since]);
     }
     if need_books {
-        w.and(format!("{number} > 0"), may_see.params.clone());
+        w.and(format!("EXISTS (SELECT 1 FROM bookAuthors ba JOIN {BOOKS} ON b.id = ba.bookId WHERE ba.authorId = a.id AND {})", may_see.sql()), may_see.params.clone());
     }
     let count = db().count(&format!("SELECT COUNT(*) FROM authors a WHERE {}", w.sql()), w.params.clone())?;
     let mut params = may_see.params;
@@ -669,8 +672,31 @@ pub fn authors(library_id: &str, user: &User, since: Option<String>, need_books:
     Ok((rows, count))
 }
 
+struct HomePage {
+    changes: u64,
+    made: std::time::Instant,
+    key: String,
+    json: Arc<Vec<u8>>,
+}
+
+/// The home page as JSON. The last ones are kept until something changes, but not longer than half an hour.
+pub fn home_page(library: &Obj, user: &User, include: Vec<String>, limit: i64) -> Result<Arc<Vec<u8>>> {
+    static KEPT: Mutex<Vec<HomePage>> = Mutex::new(vec![]);
+    let changes = crate::db::all_changes();
+    let key = format!("{} {} {include:?} {limit}", library.s("id"), user.id());
+    KEPT.lock().retain(|page| page.changes == changes && page.made.elapsed().as_secs() < 1800);
+    if let Some(page) = KEPT.lock().iter().find(|page| page.key == key) {
+        return Ok(page.json.clone());
+    }
+    let json = Arc::new(serde_json::to_vec(&shelves(library, user, include, limit)?)?);
+    let mut kept = KEPT.lock();
+    kept.truncate(3);
+    kept.insert(0, HomePage { changes, made: std::time::Instant::now(), key, json: json.clone() });
+    Ok(json)
+}
+
 /// The rows of the home page of a library
-pub fn shelves(library: &Obj, user: &User, include: Vec<String>, limit: i64) -> Result<Vec<Value>> {
+fn shelves(library: &Obj, user: &User, include: Vec<String>, limit: i64) -> Result<Vec<Value>> {
     let id = library.s("id");
     let is_podcast = library.s("mediaType") == "podcast";
     let mut shelves = vec![];
@@ -834,21 +860,58 @@ pub fn library_stats(library: &Obj) -> Result<Obj> {
     Ok(stats)
 }
 
-/// Everything that a library can be filtered by
-pub fn filter_data(library: &Obj) -> Result<Value> {
+/// Everything that a library can be filtered by, as JSON
+pub struct Filters {
+    changes: u64,
+    pub json: String,
+    pub issues: i64,
+}
+
+/// The web page asks for this with every click and waits for it, so it is kept until a book changes
+pub fn filter_data(library: &Obj) -> Result<Arc<Filters>> {
+    static KEPT: Mutex<Option<HashMap<String, Arc<Filters>>>> = Mutex::new(None);
+    let id = library.s("id");
+    let changes = crate::db::book_changes();
+    if let Some(found) = KEPT.lock().get_or_insert_default().get(id).filter(|f| f.changes == changes) {
+        return Ok(found.clone());
+    }
+    let data = collect_filters(library)?;
+    let filters = Arc::new(Filters { changes, json: data.to_string(), issues: data.i("numIssues") });
+    let mut kept = KEPT.lock();
+    let kept = kept.get_or_insert_default();
+    kept.retain(|_, f| f.changes == changes);
+    kept.insert(id.to_string(), filters.clone());
+    Ok(filters)
+}
+
+fn collect_filters(library: &Obj) -> Result<Value> {
     let id = library.s("id");
     let is_podcast = library.s("mediaType") == "podcast";
-    let table = media_table(is_podcast, "m");
-    let sorted = |mut names: Vec<String>| {
-        names.sort_by(|a, b| natural_cmp(a, b));
+    // One look at every book for all lists
+    let (mut genres, mut tags, mut narrators) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut languages, mut publishers, mut years) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let (mut count, mut issues) = (0, 0);
+    let columns = if is_podcast { "m.genres, m.tags, m.language" } else { "m.genres, m.tags, m.language, m.narrators, m.publisher, m.publishedYear" };
+    let sql = format!("SELECT {columns}, li.isMissing, li.isInvalid FROM {}, {ITEMS} WHERE m.id = li.mediaId AND li.libraryId = ?", media_table(is_podcast, "m"));
+    db().each(&sql, p![id], |row| {
+        for (key, list) in [("genres", &mut genres), ("tags", &mut tags), ("narrators", &mut narrators)] {
+            for value in row.arr(key).iter().filter_map(Value::as_str).filter(|v| !list.contains(*v)).collect::<Vec<_>>() {
+                list.insert(value.to_string());
+            }
+        }
+        for (key, list) in [("language", &mut languages), ("publisher", &mut publishers), ("publishedYear", &mut years)] {
+            if let Some(value) = row.opt(key).filter(|v| !v.is_empty() && !list.contains(*v)) {
+                list.insert(value.to_string());
+            }
+        }
+        count += 1;
+        issues += (row.b("isMissing") || row.b("isInvalid")) as i64;
+        Ok(())
+    })?;
+    let sorted = |names: HashSet<String>| {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort_by(|a, b| natural_cmp(a, b).then_with(|| a.cmp(b)));
         names
-    };
-    let in_lists = |column: &str| -> Result<Vec<String>> {
-        let sql = format!("SELECT DISTINCT json_each.value FROM {table}, {ITEMS}, json_each(m.{column}) WHERE json_valid(m.{column}) AND m.id = li.mediaId AND li.libraryId = ?");
-        Ok(sorted(db().texts(&sql, p![id])?))
-    };
-    let single = |column: &str| -> Result<Vec<String>> {
-        Ok(sorted(db().texts(&format!("SELECT DISTINCT m.{column} FROM {table}, {ITEMS} WHERE m.{column} IS NOT NULL AND m.{column} != '' AND m.id = li.mediaId AND li.libraryId = ?"), p![id])?))
     };
     let named = |table: &str| -> Result<Vec<Value>> {
         let mut rows = db().all(&format!("SELECT id, name FROM {table} WHERE libraryId = ?"), p![id])?;
@@ -858,9 +921,8 @@ pub fn filter_data(library: &Obj) -> Result<Value> {
         rows.sort_by(|a, b| natural_cmp(a.s("name"), b.s("name")));
         Ok(rows.into_iter().map(Value::Object).collect())
     };
-    let count = db().count(&format!("SELECT COUNT(*) FROM {table}, {ITEMS} WHERE m.id = li.mediaId AND li.libraryId = ?"), p![id])?;
     let mut out = json!({
-        "authors": [], "genres": in_lists("genres")?, "tags": in_lists("tags")?, "series": [], "narrators": [], "languages": single("language")?, "publishers": [], "publishedDecades": [],
+        "authors": [], "genres": sorted(genres), "tags": sorted(tags), "series": [], "narrators": [], "languages": sorted(languages), "publishers": [], "publishedDecades": [],
         "bookCount": 0, "authorCount": 0, "seriesCount": 0, "podcastCount": 0, "numIssues": 0, "loadedAt": now()
     });
     if is_podcast {
@@ -872,12 +934,12 @@ pub fn filter_data(library: &Obj) -> Result<Value> {
     out["authorCount"] = out.arr("authors").len().into();
     out["seriesCount"] = out.arr("series").len().into();
     out["bookCount"] = count.into();
-    out["narrators"] = in_lists("narrators")?.into();
-    out["publishers"] = single("publisher")?.into();
-    let mut decades: Vec<i64> = single("publishedYear")?.iter().filter_map(|y| y.trim().parse::<f64>().ok()).filter(|y| *y > 0.0 && *y < 3000.0).map(|y| (y / 10.0).floor() as i64 * 10).collect();
+    out["narrators"] = sorted(narrators).into();
+    out["publishers"] = sorted(publishers).into();
+    let mut decades: Vec<i64> = years.iter().filter_map(|y| y.trim().parse::<f64>().ok()).filter(|y| *y > 0.0 && *y < 3000.0).map(|y| (y / 10.0).floor() as i64 * 10).collect();
     decades.sort();
     decades.dedup();
     out["publishedDecades"] = decades.iter().map(i64::to_string).collect();
-    out["numIssues"] = db().count(&format!("SELECT COUNT(*) FROM {ITEMS} WHERE libraryId = ? AND (isMissing = 1 OR isInvalid = 1)"), p![id])?.into();
+    out["numIssues"] = issues.into();
     Ok(out)
 }

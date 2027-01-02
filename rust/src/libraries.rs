@@ -1,6 +1,6 @@
 //! Libraries and everything that is listed in them.
 use crate::db::db;
-use crate::http::{attachment, code, content, fail, json, ok, text, Fail, Req, Res};
+use crate::http::{attachment, code, content, fail, json, json_text, ok, text, Fail, Req, Res};
 use crate::json::{obj, to_f64, Obj, J};
 use crate::query::{self, Wanted};
 use crate::util::{self, decode_filter, natural_cmp};
@@ -196,9 +196,10 @@ pub async fn list(req: Req) -> Res {
 pub async fn one(req: Req) -> Res {
     let library = library_of(&req)?;
     if req.q("include").split(',').any(|i| i == "filterdata") {
-        let data = query::filter_data(&library)?;
+        let filters = query::filter_data(&library)?;
         let playlists = db().count("SELECT COUNT(*) FROM playlists WHERE userId = ? AND libraryId = ?", p![req.user().id(), library.s("id")])?;
-        return json(json!({ "issues": data["numIssues"], "filterdata": data, "numUserPlaylists": playlists, "library": library_json(&library) }));
+        let text = format!(r#"{{"issues":{},"filterdata":{},"numUserPlaylists":{playlists},"library":{}}}"#, filters.issues, filters.json, library_json(&library));
+        return json_text(text);
     }
     json(library_json(&library))
 }
@@ -552,13 +553,13 @@ pub async fn playlists(req: Req) -> Res {
 }
 
 pub async fn filter_data(req: Req) -> Res {
-    json(query::filter_data(&library_of(&req)?)?)
+    json_text(query::filter_data(&library_of(&req)?)?.json.clone())
 }
 
 pub async fn personalized(req: Req) -> Res {
     let library = library_of(&req)?;
     let limit = req.number("limit").filter(|l| *l > 0).unwrap_or(10);
-    json(query::shelves(&library, req.user(), include_of(&req), limit)?)
+    json_text(query::home_page(&library, req.user(), include_of(&req), limit)?.to_vec())
 }
 
 pub async fn search(req: Req) -> Res {

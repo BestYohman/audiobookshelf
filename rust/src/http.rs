@@ -2,7 +2,7 @@
 use crate::cfg::cfg;
 use crate::json::J;
 use crate::users::User;
-use crate::{auth, error, settings, util};
+use crate::{auth, error, info, settings, util};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use bytes::Bytes;
@@ -108,6 +108,11 @@ fn build(code: u16, kind: &'static str, body: impl Into<Body>) -> Response<Body>
 
 pub fn json(value: impl serde::Serialize) -> Res {
     json_code(200, value)
+}
+
+/// For what is JSON already
+pub fn json_text(text: impl Into<Body>) -> Res {
+    Ok(build(200, "application/json; charset=utf-8", text))
 }
 
 pub fn json_code(code: u16, value: impl serde::Serialize) -> Res {
@@ -403,6 +408,9 @@ fn cors_allowed(path: &str, origin: &str) -> bool {
     (for_apps || !allowed.is_empty()) && (origin == "capacitor://localhost" || origin == "http://localhost" || allowed.iter().any(|o| o == origin))
 }
 
+/// What a person waits for. It is noted if it takes long.
+const PAGES: [&str; 7] = ["GET /api/libraries", "GET /api/items", "GET /api/me", "GET /api/authors", "GET /api/series", "GET /api/collections", "GET /api/playlists"];
+
 pub async fn handle(routes: Arc<Routes>, request: axum::http::Request<Body>, remote: Option<SocketAddr>) -> Response<Body> {
     let origin = header_text(request.headers(), "origin").to_string();
     let path = request.uri().path().to_string();
@@ -411,7 +419,12 @@ pub async fn handle(routes: Arc<Routes>, request: axum::http::Request<Body>, rem
     } else {
         let what = format!("{} {path}", request.method());
         // On its own, so that changes are finished if the browser does not wait for the answer
+        let begun = std::time::Instant::now();
         let answer = crate::work::spawn(route(routes, request, remote)).await;
+        let seconds = begun.elapsed().as_secs_f64();
+        if seconds > 1.0 && PAGES.iter().any(|start| what.starts_with(start)) {
+            info!("[Server] {what} took {seconds:.1} seconds");
+        }
         match answer.unwrap_or_else(|_| fail(500, "Internal Server Error")) {
             Ok(response) => response,
             Err(Fail::Code(n)) => code(n).unwrap_or_default(),

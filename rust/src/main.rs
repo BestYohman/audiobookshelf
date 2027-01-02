@@ -79,6 +79,8 @@ fn main() {
     info!("=== Starting Server ===");
     info!("[Server] Init v{} on {} {}", cfg::VERSION, std::env::consts::OS, std::env::consts::ARCH);
     info!("[Server] Options: CONFIG_PATH={}, METADATA_PATH={}, PORT={}, HOST={}, SOURCE={}", cfg.config, cfg.metadata, cfg.port, cfg.host.as_deref().unwrap_or(""), cfg.source);
+    #[cfg(windows)]
+    end_together();
     let result = runtime.block_on(run());
     if let Err(err) = result {
         error!("[Server] Stopped: {err:#}");
@@ -86,6 +88,22 @@ fn main() {
     }
     info!("Server stopped. Exiting.");
     runtime.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// If this program is ended by force, its ffmpeg ends as well
+#[cfg(windows)]
+fn end_together() {
+    use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
+    // SAFETY: the structure has the size that is given. The job stays open until this program ends, which is its purpose.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        if !job.is_null() && SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) != 0 {
+            AssignProcessToJobObject(job, GetCurrentProcess());
+        }
+    }
 }
 
 async fn run() -> Result<()> {
@@ -140,15 +158,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(next: impl As
     let app = tower::ServiceBuilder::new().layer(for_apps).layer(for_pages).service(app);
     // Before anything looks at the books
     let turn = work::write_turn().await;
-    work::spawn(async move {
-        let changed = tools::finish_work();
-        drop(turn);
-        for id in changed {
-            if let Err(err) = scan::scan_item(&id, None).await {
-                error!("[Tools] {err:#}");
-            }
-        }
-    });
+    work::spawn(tools::finish_work(turn));
     cron::start();
     watch::start();
 

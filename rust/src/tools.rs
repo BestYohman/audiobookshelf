@@ -10,6 +10,7 @@ use crate::{error, files, info, library, net, socket, warn};
 use anyhow::{anyhow, ensure, Context, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use crate::work::WriteTurn;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -73,39 +74,63 @@ fn state_of(path: &str) -> Value {
     files::stat(path).map_or(Value::Null, |s| json!([s.size, s.mtime]))
 }
 
-/// Writes `new` over `old`. After that `old` gets the name `name`, and the files in `remove` go away.
+fn note_of(new: &str) -> String {
+    format!("{new}{NOTE}")
+}
+
+/// Writes `new` over `old`. After that `old` gets the name `name`, and the files in `remove` go away. The note stays, so that
+/// the book can be scanned before it is removed. Without a note after a problem, nothing has changed.
 fn hand_over(new: &str, old: &str, name: Option<&str>, remove: &[String]) -> Result<()> {
+    for path in remove.iter().map(String::as_str).chain([old]) {
+        files::can_change(path).with_context(|| format!("\"{path}\" can not be changed. Maybe another program uses it"))?;
+    }
     let more = files::size_of(new) - files::size_of(old);
     if let Some(free) = files::free_space(dirname(old)).filter(|_| more > 0) {
         ensure!(more as u64 + 32 * 1024 * 1024 <= free, "There is not enough space on the drive of \"{old}\". The new file needs {} MB more", more / 1_000_000 + 33);
     }
-    let note = format!("{new}{NOTE}");
+    let note = note_of(new);
     std::fs::OpenOptions::new().write(true).open(new)?.sync_all()?;
-    let todo = json!({ "new": new, "old": old, "before": state_of(old), "name": name, "remove": remove });
+    let before = state_of(old);
+    let remove: Vec<Value> = remove.iter().map(|path| json!({ "path": path, "before": state_of(path) })).collect();
+    let todo = json!({ "old": old, "before": before, "name": name, "remove": remove });
     std::fs::File::create(&note).and_then(|mut f| f.write_all(todo.to_string().as_bytes()).and_then(|_| f.sync_all())).with_context(|| format!("Failed to write \"{note}\""))?;
-    finish(&note, &todo)
+    finish(new, &todo).inspect_err(|_| {
+        if state_of(old) == before {
+            files::remove(&note);
+        }
+    })
 }
 
-fn finish(note: &str, todo: &Value) -> Result<()> {
-    let (new, old, name) = (todo.s("new"), todo.s("old"), todo.opt("name").filter(|n| *n != todo.s("old")));
+/// The new version is removed as the last step. Without it only files that could not be removed may be left.
+fn finish(new: &str, todo: &Value) -> Result<()> {
+    let (old, name) = (todo.s("old"), todo.opt("name").filter(|n| *n != todo.s("old")));
     // Without the old file this was nearly done
-    if !name.is_some_and(|name| !files::exists(old) && files::exists(name)) {
+    let is_in_place = !files::exists(new) || name.is_some_and(|name| !files::exists(old) && files::exists(name));
+    if !is_in_place {
         copy_into(new, old).with_context(|| format!("\"{old}\" can not be written"))?;
         if let Some(name) = name {
             std::fs::rename(old, name).with_context(|| format!("\"{old}\" can not get the name \"{name}\""))?;
         }
     }
-    for path in todo.arr("remove").iter().filter_map(Value::as_str) {
-        files::remove(path);
+    for file in todo.arr("remove") {
+        let path = file.s("path");
+        // Somebody may have put another file there since then
+        if files::exists(path) && state_of(path) == file["before"] {
+            files::remove(path);
+        }
     }
-    files::remove(note);
-    files::remove(new);
+    if files::exists(new) {
+        files::remove(new);
+    }
     Ok(())
 }
 
 /// If a file is still as it was when this program stopped, and was not replaced by somebody since then
-fn is_unfinished(todo: &Value) -> bool {
-    let (new, old) = (todo.s("new"), todo.s("old"));
+fn is_unfinished(new: &str, todo: &Value) -> bool {
+    let old = todo.s("old");
+    if !files::exists(new) {
+        return true;
+    }
     if !files::exists(old) {
         return todo.opt("name").is_some_and(files::exists);
     }
@@ -119,18 +144,23 @@ fn is_unfinished(todo: &Value) -> bool {
     state_of(old) == todo["before"] || (files::size_of(old) <= files::size_of(new) && (wanted.starts_with(&now) || now.iter().all(|b| *b == 0)))
 }
 
-/// Ends what was stopped the last time. Returns the items whose files have changed.
-pub fn finish_work() -> Vec<String> {
-    let mut changed = vec![];
+/// "tagged-<id>.mp3" and "encoding-<id>.m4b". A track of a book can begin with the same words.
+fn is_new_version(name: &str) -> bool {
+    ["tagged-", "encoding-"].iter().any(|start| name.strip_prefix(start).and_then(|rest| rest.get(..36)).is_some_and(crate::util::is_uuid))
+}
+
+/// Ends what was stopped the last time, before anything else looks at the books
+pub async fn finish_work(turn: WriteTurn) {
     for folder in std::fs::read_dir(metadata_path(&["cache", "items"])).into_iter().flatten().flatten().map(|e| e.path()) {
+        let id = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             let (path, name) = (posix(&entry.path()), entry.file_name().to_string_lossy().into_owned());
-            if !name.ends_with(NOTE) {
-                if (name.starts_with("tagged-") || name.starts_with("encoding")) && !files::exists(&format!("{path}{NOTE}")) {
+            let Some(new) = path.strip_suffix(NOTE) else {
+                if is_new_version(&name) && !files::exists(&note_of(&path)) {
                     files::remove(&path);
                 }
                 continue;
-            }
+            };
             let todo: Value = std::fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
             let old = todo.s("old");
             if old.is_empty() {
@@ -138,19 +168,21 @@ pub fn finish_work() -> Vec<String> {
                 files::remove(&path);
             } else if !files::exists(dirname(old)) {
                 warn!("[Tools] The new version of \"{old}\" is not in place yet, as its folder can not be reached. It is tried again at the next start");
-            } else if !is_unfinished(&todo) {
+            } else if !is_unfinished(new, &todo) {
                 warn!("[Tools] \"{old}\" has changed since its new version was made, so it stays as it is");
-                files::remove(todo.s("new"));
+                files::remove(new);
                 files::remove(&path);
-            } else if let Err(err) = finish(&path, &todo) {
+            } else if let Err(err) = finish(new, &todo) {
                 error!("[Tools] The new version of \"{old}\" is not in place yet: {err:#}. It is tried again at the next start");
             } else {
                 info!("[Tools] The new version of \"{old}\" is in place. This was not finished the last time");
-                changed.extend(folder.file_name().map(|n| n.to_string_lossy().into_owned()));
+                match crate::scan::scan_written(&turn, &id, old, todo.opt("name").unwrap_or(old)).await {
+                    Ok(()) => drop(files::remove(&path)),
+                    Err(err) => error!("[Tools] \"{old}\" can not be scanned: {err:#}"),
+                }
             }
         }
     }
-    changed
 }
 
 /// Removes the files of items that are only kept for a while, but not those that are still needed
@@ -288,6 +320,8 @@ async fn make_m4b(item: &Obj, used: &[Value], cache: &str, folder: &str, target:
     if !is_writable_dir(folder) {
         return Err(tasks::text("Target directory is not writable", "MessageTaskTargetDirectoryNotWritable", &[]));
     }
+    // Better now than after half an hour
+    all_can_change(used)?;
     // The name can not be the one of a track, as the originals are kept in the same folder
     let (tag_path, list, temp) = (join(cache, "ffmetadata.txt"), join(cache, "files.txt"), join(cache, &format!("encoding-{}.m4b", uuid::Uuid::new_v4())));
     files::write_text(&tag_path, &tag_file(&tags_for_files(item, 1), book.arr("chapters"))).map_err(|err| {
@@ -344,38 +378,51 @@ async fn make_m4b(item: &Obj, used: &[Value], cache: &str, folder: &str, target:
         }
     };
     // Nothing of the original goes before the new file is complete
-    put_in_place(used, cache, &new, target).await.map_err(|err| {
+    put_in_place(id, used, cache, &new, target).await.map_err(|err| {
         error!("[AbMergeManager] Failed to move the m4b file to \"{target}\": {err:#}");
         tasks::text("Failed to move m4b file", "MessageTaskFailedToMoveM4bFile", &[])
     })
 }
 
-async fn put_in_place(used: &[Value], cache: &str, new: &str, target: &str) -> Result<()> {
+async fn put_in_place(item_id: &str, used: &[Value], cache: &str, new: &str, target: &str) -> Result<()> {
     let is_target = |path: &str| path == target || files::is_same(path, target);
+    let first = crate::scan::path_of(&used[0]);
+    let others: Vec<String> = used[1..].iter().map(|f| f["metadata"].str("path")).filter(|p| !is_target(p)).collect();
     let saved = (|| {
         for file in used {
             back_up(crate::scan::path_of(file), &backup_path(cache, file))?;
         }
-        // Another file with this name, which the book does not play
-        if files::exists(target) && !used.iter().any(|f| is_target(crate::scan::path_of(f))) {
-            back_up(target, &join(cache, &format!("before/{}", basename(target))))?;
+        if files::exists(target) {
+            files::can_change(target).with_context(|| format!("\"{target}\" can not be changed. Maybe another program uses it"))?;
+            // Another file with this name, which the book does not play
+            if !used.iter().any(|f| is_target(crate::scan::path_of(f))) {
+                back_up(target, &join(cache, &format!("before/{}", basename(target))))?;
+            }
         }
         Ok(())
     })();
-    let first = crate::scan::path_of(&used[0]);
-    let others: Vec<String> = used[1..].iter().map(|f| f["metadata"].str("path")).filter(|p| !is_target(p)).collect();
-    let _turn = crate::work::write_turn().await;
+    let turn = crate::work::write_turn().await;
+    let note = note_of(new);
     // The first file becomes the new one, so that the book keeps its number
-    let Err(err) = saved.and_then(|_| hand_over(new, first, Some(target), &others)) else { return Ok(()) };
-    let note = format!("{new}{NOTE}");
-    if files::exists(&note) {
-        if let Err(problem) = copy_into(&backup_path(cache, &used[0]), first) {
-            return Err(err.context(format!("The new file is finished at the next start, as the original can not be put back either ({problem}). The originals are in \"{cache}\"")));
+    if let Err(err) = saved.and_then(|_| hand_over(new, first, Some(target), &others)) {
+        if files::exists(&note) {
+            if let Err(problem) = copy_into(&backup_path(cache, &used[0]), first) {
+                return Err(err.context(format!("The new file is finished at the next start, as the original can not be put back either ({problem}). The originals are in \"{cache}\"")));
+            }
+            files::remove(&note);
         }
+        files::remove(new);
+        return Err(err.context("The files of the book are as before"));
+    }
+    // The old files are gone, so the book can not be played before this
+    crate::scan::scan_written(&turn, item_id, first, target).await.context("The new file is in place, but the book can not be scanned")?;
+    let left: Vec<&String> = others.iter().filter(|p| files::exists(p)).collect();
+    if let Some(path) = left.first() {
+        error!("[AbMergeManager] {} old file(s), such as \"{path}\", can not be deleted. Maybe another program uses them. This is tried again at the next start", left.len());
+    } else {
         files::remove(&note);
     }
-    files::remove(new);
-    Err(err.context("The files of the book are as before"))
+    Ok(())
 }
 
 fn book_of(req: &Req) -> Result<Obj, Fail> {
@@ -403,7 +450,11 @@ pub async fn encode_m4b(req: Req) -> Res {
         return text(400, "Audiobook is already processing");
     }
     let user = req.user().id().to_string();
-    crate::work::spawn(merge(item, user, req.query.clone()));
+    crate::work::spawn(async move {
+        let id = item.str("id");
+        let _ = crate::work::spawn(merge(item, user, req.query)).await;
+        MERGES.lock().remove(&id);
+    });
     ok()
 }
 
@@ -460,7 +511,8 @@ fn add_tag_job(job: TagJob) {
         loop {
             let job = TAGS.lock().current.clone();
             let Some(job) = job else { break };
-            embed(&job).await;
+            // On its own, so that the others get their turn whatever happens
+            let _ = crate::work::spawn(async move { embed(&job).await }).await;
             let mut queue = TAGS.lock();
             queue.current = queue.waiting.pop_front();
             if let Some(next) = &queue.current {
@@ -494,17 +546,26 @@ async fn embed(job: &TagJob) {
     }
 }
 
+fn all_can_change(used: &[Value]) -> Result<(), Value> {
+    for path in used.iter().map(crate::scan::path_of) {
+        if let Err(err) = files::can_change(path) {
+            let name = basename(path);
+            error!("[Tools] \"{path}\" can not be changed: {err}");
+            return Err(tasks::text(format!("Audio file \"{name}\" is not writable"), "MessageTaskAudioFileNotWritable", &[name]));
+        }
+    }
+    Ok(())
+}
+
 async fn embed_all(item: &Obj, used: &[Value], job: &TagJob) -> Result<(), Value> {
     let id = item.s("id");
     let book = &item["media"];
     if !is_writable_dir(&folder_of(item)) {
         return Err(tasks::text("Target directory is not writable", "MessageTaskTargetDirectoryNotWritable", &[]));
     }
-    for path in used.iter().map(crate::scan::path_of) {
-        if std::fs::OpenOptions::new().write(true).open(path).is_err() {
-            let name = basename(path);
-            return Err(tasks::text(format!("Audio file \"{name}\" is not writable"), "MessageTaskAudioFileNotWritable", &[name]));
-        }
+    all_can_change(used)?;
+    if used.is_empty() {
+        return Err(tasks::text("The book has no audio files any more", "MessageTaskFailedToEmbedMetadataInFile", &[item["media"].s("title")]));
     }
     let cache = cache_folder(id);
     let is_new = !files::exists(&cache);
@@ -536,12 +597,14 @@ async fn embed_all(item: &Obj, used: &[Value], job: &TagJob) -> Result<(), Value
         let result = match write_tags(path, &cache, book.opt("coverPath"), &tag_path, file.i("index"), kind, file.f("duration"), progress, None).await {
             Ok(new) => {
                 let _turn = crate::work::write_turn().await;
-                hand_over(&new, path, None, &[]).inspect_err(|_| {
-                    // With a note it is finished at the next start
-                    if !files::exists(&format!("{new}{NOTE}")) {
-                        files::remove(&new);
-                    }
-                })
+                let result = hand_over(&new, path, None, &[]);
+                if result.is_ok() {
+                    files::remove(&note_of(&new));
+                } else if !files::exists(&note_of(&new)) {
+                    files::remove(&new);
+                }
+                // With a note it is finished at the next start
+                result
             }
             Err(why) => Err(anyhow!("{why:?}")),
         };

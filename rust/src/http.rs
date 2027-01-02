@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub type Res = Result<Response<Body>, Fail>;
@@ -467,7 +468,11 @@ async fn route(routes: Arc<Routes>, request: axum::http::Request<Body>, remote: 
         headers: parts.headers,
     };
     if !route.open {
-        let Some(user) = auth::user_of_request(&req)? else { return code(401) };
+        let Some(user) = auth::user_of_request(&req)? else {
+            // A browser that is in the middle of an upload sees the answer only if everything was taken
+            let _ = tokio::time::timeout(Duration::from_secs(300), body.into_data_stream().for_each(|_| std::future::ready(()))).await;
+            return code(401);
+        };
         req.user = Some(user);
     }
     let kind = req.header("content-type").split(';').next().unwrap_or("").trim().to_lowercase();

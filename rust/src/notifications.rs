@@ -48,7 +48,7 @@ pub fn fire(event: &str, data: impl FnOnce() -> Value) {
     crate::work::spawn(async move {
         let mut next = Some(first);
         while let Some((event, data)) = next {
-            send_all(&event, &data, false).await;
+            let _ = crate::work::spawn(async move { send_all(&event, &data, false).await }).await;
             tokio::time::sleep(Duration::from_millis(settings::notification().i("notificationDelay").max(0) as u64)).await;
             let mut queue = QUEUE.lock();
             next = queue.waiting.pop_front();

@@ -6,7 +6,7 @@ use crate::folders::{self, Group};
 use crate::json::{obj, same, Obj, J};
 use crate::tasks::{self, Task};
 use crate::util::{self, basename, elapsed_pretty, file_type, format_of};
-use crate::work::{self, STEP};
+use crate::work::{self, WriteTurn, STEP};
 use crate::{audio, book_scan, debug, error, info, libraries, library, p, podcast_scan, socket, upgrade, warn, watch};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -28,6 +28,8 @@ struct Run {
 /// Libraries that are scanned or matched now
 static RUNNING: LazyLock<Mutex<HashMap<String, Run>>> = LazyLock::new(Default::default);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Scans that were asked for while none may begin
+static LATER: Mutex<Vec<(String, bool)>> = Mutex::new(vec![]);
 
 pub fn cancel(library_id: &str) {
     if let Some(run) = RUNNING.lock().get_mut(library_id) {
@@ -49,10 +51,9 @@ pub struct Running(String);
 impl Drop for Running {
     fn drop(&mut self) {
         let run = RUNNING.lock().remove(&self.0).unwrap_or_default();
-        if let Some(force) = run.again.filter(|_| may_begin()) {
-            let id = self.0.clone();
-            info!("[LibraryScanner] Library {id} is scanned again, as somebody asked for it in the meantime");
-            scan_later(id, force);
+        if let Some(force) = run.again {
+            info!("[LibraryScanner] Library {} is scanned again, as somebody asked for it in the meantime", self.0);
+            scan_later(self.0.clone(), force);
         }
     }
 }
@@ -72,6 +73,12 @@ pub fn begin(library_id: &str) -> Option<Running> {
 }
 
 fn scan_later(library_id: String, force: bool) {
+    if work::is_stopping() {
+        return;
+    }
+    if PAUSED.load(Ordering::Relaxed) {
+        return LATER.lock().push((library_id, force));
+    }
     work::spawn(async move { scan_library(&library_id, force).await });
 }
 
@@ -81,6 +88,8 @@ pub struct Pause(());
 impl Drop for Pause {
     fn drop(&mut self) {
         PAUSED.store(false, Ordering::Relaxed);
+        let waiting = std::mem::take(&mut *LATER.lock());
+        waiting.into_iter().for_each(|(id, force)| scan_later(id, force));
     }
 }
 
@@ -164,6 +173,8 @@ pub struct ScanItem {
     /// Details from the names of the folders
     pub found: Obj,
     pub files: Vec<ScanFile>,
+    /// Files that are written at the moment. They are looked at when they are complete.
+    pending: Vec<String>,
 }
 
 pub fn kind_of(file: &Value) -> &'static str {
@@ -181,7 +192,7 @@ impl ScanItem {
         let podcast = libraries::is_podcast(library);
         let files = files.into_iter().filter_map(|(rel, path)| Some(ScanFile { stat: files::stat(&path).ok()?, rel, path })).collect();
         Some(ScanItem {
-            folder_id: folder.str("id"), library_id: library.str("id"), podcast, found: folders::details(podcast, rel_path, is_file), path, rel_path: rel_path.into(), is_file, stat, files,
+            folder_id: folder.str("id"), library_id: library.str("id"), podcast, found: folders::details(podcast, rel_path, is_file), path, rel_path: rel_path.into(), is_file, stat, files, pending: vec![],
         })
     }
 
@@ -239,8 +250,8 @@ fn scan_folder(library: &Obj, folder: &Value) -> Vec<ScanItem> {
         .collect()
 }
 
-/// One item again. Files that are still copied are left out.
-fn scan_path(library: &Obj, folder: &Value, path: &str, is_file: bool) -> Option<ScanItem> {
+/// One item again. Files that are still copied are left out, apart from those that are known to be complete.
+fn scan_path(library: &Obj, folder: &Value, path: &str, is_file: bool, complete: &[String]) -> Option<ScanItem> {
     let root = util::posix_str(folder.s("path"));
     let rel = path.strip_prefix(root.trim_end_matches('/')).unwrap_or(path).trim_start_matches('/').to_string();
     let files: Vec<(String, String)> = if is_file {
@@ -248,17 +259,15 @@ fn scan_path(library: &Obj, folder: &Value, path: &str, is_file: bool) -> Option
     } else {
         files::list_all(path).into_iter().map(|f| (f.path, f.full)).collect()
     };
-    let files = files
-        .into_iter()
-        .filter(|(_, full)| {
-            let pending = watch::is_pending(full);
-            if pending {
-                info!("[LibraryItemScanner] Skipping watcher pending file \"{full}\" during scan of library item path \"{path}\"");
-            }
-            !pending
-        })
-        .collect();
-    ScanItem::read(library, folder, &rel, is_file, files)
+    // Files with text are short, and without them the details would change
+    let (pending, files): (Vec<_>, Vec<_>) =
+        files.into_iter().partition(|(rel, full)| matches!(file_type(&format_of(rel)), "audio" | "ebook" | "image") && !complete.contains(full) && watch::is_pending(full));
+    let mut item = ScanItem::read(library, folder, &rel, is_file, files)?;
+    item.pending = pending.into_iter().map(|(_, full)| full).collect();
+    for full in &item.pending {
+        info!("[LibraryItemScanner] \"{full}\" is still written. It is scanned when it is complete");
+    }
+    Some(item)
 }
 
 // What has changed
@@ -365,6 +374,11 @@ fn compare(row: &mut Obj, item: &ScanItem, log: &mut ScanLog) -> Result<Changes>
     let mut kept: Vec<Value> = vec![];
     for old in row.arr("libraryFiles") {
         let at = left.iter().position(|f| path_of(f) == path_of(old)).or_else(|| left.iter().position(|f| f["ino"] == old["ino"]));
+        if at.is_none() && item.pending.iter().any(|path| path == path_of(old)) {
+            // It stays as it is until the new version can be read
+            kept.push(old.clone());
+            continue;
+        }
         let Some(at) = at else {
             log.info(format!("Library file \"{}\" was removed from library item \"{name}\"", path_of(old)));
             out.removed.push(old.clone());
@@ -397,10 +411,10 @@ fn compare(row: &mut Obj, item: &ScanItem, log: &mut ScanLog) -> Result<Changes>
     }
     out.any = !changes.is_empty() || out.files();
     if out.any {
+        changes.insert("size".into(), kept.iter().map(|f| f["metadata"].i("size")).sum::<i64>().into());
         if out.files() {
             changes.insert("libraryFiles".into(), kept.into());
         }
-        changes.insert("size".into(), item.size().into());
         changes.insert("lastScan".into(), now().into());
         changes.insert("lastScanVersion".into(), VERSION.into());
         db().update("libraryItems", row.s("id"), changes.clone())?;
@@ -548,10 +562,12 @@ pub async fn scan_library(library_id: &str, force: bool) {
         return warn!("[LibraryScanner] Library has no folders to scan \"{name}\"");
     }
     let Some(running) = begin(library_id) else {
-        if let Some(run) = RUNNING.lock().get_mut(library_id).filter(|run| !run.cancelled) {
+        info!("[LibraryScanner] Library \"{name}\" is busy, so it is scanned after that");
+        if let Some(run) = RUNNING.lock().get_mut(library_id) {
             run.again = Some(force || run.again.unwrap_or(false));
+            return;
         }
-        return info!("[LibraryScanner] Library \"{name}\" is busy, so it is scanned after that");
+        return scan_later(library_id.to_string(), force);
     };
     let precedence = library["settings"].g("metadataPrecedence").clone();
     let is_book = !libraries::is_podcast(&library);
@@ -683,10 +699,19 @@ pub struct NewPlace {
 /// Returns "UPDATED", "UPTODATE" or "NOTHING"
 pub async fn scan_item(id: &str, place: Option<NewPlace>) -> Result<&'static str> {
     let _turn = STEP.lock().await;
-    scan_item_now(id, place).await
+    scan_item_now(id, place, &[]).await
 }
 
-async fn scan_item_now(id: &str, place: Option<NewPlace>) -> Result<&'static str> {
+/// Right after this program has written a file of an item, still in the same turn. It had the path `old` before.
+pub async fn scan_written(_turn: &WriteTurn, id: &str, old: &str, path: &str) -> Result<()> {
+    let Some(row) = db().get("libraryItems", id)? else { return Ok(()) };
+    // A book without a folder of its own
+    let is_moved = row.b("isFile") && old != path && row.s("path") == old;
+    let place = is_moved.then(|| NewPlace { path: path.to_string(), folder_id: row.str("libraryFolderId"), is_file: true });
+    scan_item_now(id, place, &[path.to_string()]).await.map(drop)
+}
+
+async fn scan_item_now(id: &str, place: Option<NewPlace>, complete: &[String]) -> Result<&'static str> {
     let Some(mut row) = db().get("libraryItems", id)? else { return Ok("NOTHING") };
     let Some(library) = libraries::get(row.s("libraryId"))? else { return Ok("NOTHING") };
     let (path, folder_id, is_file) = match place {
@@ -697,7 +722,7 @@ async fn scan_item_now(id: &str, place: Option<NewPlace>) -> Result<&'static str
         error!("[LibraryItemScanner] Folder not found for library item \"{id}\"");
         return Ok("NOTHING");
     };
-    let Some(item) = scan_path(&library, folder, &util::posix_str(&path), is_file) else { return Ok("NOTHING") };
+    let Some(item) = scan_path(&library, folder, &util::posix_str(&path), is_file, complete) else { return Ok("NOTHING") };
     let mut log = ScanLog::new(&item.rel_path);
     let changes = compare(&mut row, &item, &mut log)?;
     let different = rescan(&row, &item, &changes, &library["settings"], &mut log).await?;
@@ -811,7 +836,7 @@ async fn scan_group(library: &Obj, folder: &Value, mut group: Group, results: &m
             results.missing += 1;
             return Ok(());
         }
-        if scan_item_now(id, place).await.with_context(|| format!("while scanning \"{path}\""))? == "UPDATED" {
+        if scan_item_now(id, place, &[]).await.with_context(|| format!("while scanning \"{path}\""))? == "UPDATED" {
             results.updated += 1;
         }
         return Ok(());
@@ -828,7 +853,7 @@ async fn scan_group(library: &Obj, folder: &Value, mut group: Group, results: &m
         warn!("[LibraryScanner] Files were modified in a parent directory of a library item \"{child}\" - ignoring");
         return Ok(());
     }
-    let Some(item) = scan_path(library, folder, &path, group.single).filter(|i| !i.files.is_empty()) else { return Ok(()) };
+    let Some(item) = scan_path(library, folder, &path, group.single, &[]).filter(|i| !i.files.is_empty()) else { return Ok(()) };
     let mut log = ScanLog::new(&item.rel_path);
     if let Some(id) = add_item(&item, &library["settings"], &mut log).await.with_context(|| format!("while scanning \"{path}\""))? {
         socket::emit_item_id("item_added", &id);

@@ -166,40 +166,49 @@ fn add_downloads(item: &Obj, episodes: &[Value], automatic: bool) {
 async fn work() {
     loop {
         let next = QUEUE.lock().current.clone();
-        let Some(mut download) = next else { break };
-        download.started_at = Some(now());
-        if files::exists(&download.target()) {
-            download.with_id = true;
+        let Some(download) = next else { break };
+        let (folder, target) = (download.folder.clone(), download.target());
+        // On its own, so that the others get their turn whatever happens
+        if crate::work::spawn(load(download)).await.is_err() {
+            watch::watch_dir_again(&folder);
+            watch::set_downloading(&target, false);
         }
-        QUEUE.lock().current = Some(download.clone());
-        let title = download.episode.str("title");
-        let description = tasks::text(format!("Downloading episode \"{title}\"."), "MessageTaskDownloadingEpisodeDescription", &[&title]);
-        let data = json!({ "libraryId": download.library_id, "libraryItemId": download.item_id });
-        let task = Task::start("download-podcast-episode", tasks::text("Downloading episode", "MessageDownloadingEpisode", &[]), description, false, data, Some(&download.item_id));
-        download.emit("episode_download_started");
-        let target = download.target();
-        watch::ignore_dir(&download.folder);
-        watch::set_downloading(&target, true);
-        let result = fetch(&download, &target).await;
-        download.finished_at = Some(now());
-        download.failed = result.is_err();
-        match result {
-            Ok(()) => {
-                info!("[PodcastManager] Successfully downloaded podcast episode \"{title}\"");
-                task.finish_as_is();
-            }
-            Err(err) => {
-                error!("[PodcastManager] Podcast Episode download of \"{title}\" failed: {err:#}");
-                files::remove(&target);
-                task.fail(tasks::general_failure());
-            }
-        }
-        download.emit("episode_download_finished");
-        watch::watch_dir_again(&download.folder);
-        watch::set_downloading(&target, false);
         let mut queue = QUEUE.lock();
         queue.current = queue.waiting.pop_front();
     }
+}
+
+async fn load(mut download: Download) {
+    download.started_at = Some(now());
+    if files::exists(&download.target()) {
+        download.with_id = true;
+    }
+    QUEUE.lock().current = Some(download.clone());
+    let title = download.episode.str("title");
+    let description = tasks::text(format!("Downloading episode \"{title}\"."), "MessageTaskDownloadingEpisodeDescription", &[&title]);
+    let data = json!({ "libraryId": download.library_id, "libraryItemId": download.item_id });
+    let task = Task::start("download-podcast-episode", tasks::text("Downloading episode", "MessageDownloadingEpisode", &[]), description, false, data, Some(&download.item_id));
+    download.emit("episode_download_started");
+    let target = download.target();
+    watch::ignore_dir(&download.folder);
+    watch::set_downloading(&target, true);
+    let result = fetch(&download, &target).await;
+    download.finished_at = Some(now());
+    download.failed = result.is_err();
+    match result {
+        Ok(()) => {
+            info!("[PodcastManager] Successfully downloaded podcast episode \"{title}\"");
+            task.finish_as_is();
+        }
+        Err(err) => {
+            error!("[PodcastManager] Podcast Episode download of \"{title}\" failed: {err:#}");
+            files::remove(&target);
+            task.fail(tasks::general_failure());
+        }
+    }
+    download.emit("episode_download_finished");
+    watch::watch_dir_again(&download.folder);
+    watch::set_downloading(&target, false);
 }
 
 /// Loads the file, writes tags into it and adds the episode

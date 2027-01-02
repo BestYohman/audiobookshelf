@@ -349,7 +349,7 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
     let sound = Sound::of(changes, &audio_files, all_files);
     let audio_changed = sound.has_changed();
     let Sound { removed, modified, added } = sound;
-    let (mut replaced, mut chapters_from_audio) = (false, false);
+    let (mut replaced, mut chapters_from_audio, mut same_sound) = (false, false, false);
     let used = |files: &[Value]| -> Vec<Value> { files.iter().filter(|f| !f.b("exclude")).cloned().collect() };
     if audio_changed {
         let before = used(&audio_files);
@@ -360,6 +360,7 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
         }
         replaced = !removed.is_empty() || !modified.is_empty() || audio_files.is_empty();
         let paths_before: Vec<String> = audio_files.iter().map(|f| path_of(f).to_string()).collect();
+        let lengths_before: Vec<f64> = audio_files.iter().map(|f| f.f("duration")).collect();
         audio_files.retain(|f| !removed.iter().any(|r| path_of(r) == path_of(f) || r["ino"] == f["ino"]));
         for new in audio::examine_all(true, &modified, &item.found).await {
             let at = audio_files.iter().position(|f| path_of(f) == path_of(&new)).or_else(|| audio_files.iter().position(|f| f["ino"] == new["ino"]));
@@ -369,7 +370,11 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
             }
         }
         audio_files.extend(audio::examine_all(true, &added, &item.found).await);
-        audio::put_in_order(&mut audio_files);
+        // Only tags were written, so the order and the chapters that somebody has made still fit
+        same_sound = removed.is_empty() && audio_files.len() == lengths_before.len() && audio_files.iter().zip(&lengths_before).all(|(f, length)| (f.f("duration") - length).abs() < 1.0);
+        if !same_sound || !audio_files.iter().any(|f| f.b("manuallyVerified")) {
+            audio::put_in_order(&mut audio_files);
+        }
 
         let is_old = |f: &&Value| paths_before.iter().any(|p| p == path_of(f));
         let playable: Vec<&Value> = audio_files.iter().filter(|f| !f.b("exclude")).collect();
@@ -417,7 +422,10 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
     // Details
     let mut details = details_of(item, &audio_files, ebook.as_ref(), settings, Some(id), log);
     let playable = used(&audio_files);
-    if audio_changed && (replaced || chapters_from_audio) && !playable.is_empty() {
+    let own_chapters_fit = same_sound && !chapters_from_audio && !book.arr("chapters").is_empty();
+    if own_chapters_fit {
+        details.remove("chapters");
+    } else if audio_changed && (replaced || chapters_from_audio) && !playable.is_empty() {
         let from_audio = audio::book_chapters(details.s("title"), &playable, log);
         let chapters = if chapters_from_audio && !from_audio.is_empty() { from_audio } else { upgrade::choose_chapters(book.arr("chapters"), &from_audio, set.f("duration")) };
         if chapters.is_empty() && !book.arr("chapters").is_empty() {

@@ -316,6 +316,18 @@ pub fn free_space(folder: &str) -> Option<u64> {
     (works != 0).then_some(free)
 }
 
+/// If a file can be written and removed. On Windows other programs can prevent this as long as they use it.
+pub fn can_change(path: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
+        std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, GENERIC_WRITE | DELETE);
+    }
+    options.open(path).map(drop)
+}
+
 /// Two paths of one file, such as with other letters on Windows
 pub fn is_same(a: &str, b: &str) -> bool {
     matches!((stat(a), stat(b)), (Ok(a), Ok(b)) if a.ino == b.ino && a.dev == b.dev)

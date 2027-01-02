@@ -10,6 +10,12 @@ Everything works as before: web page, apps, users, listening positions, book upg
 - The settings say what is wrong and warn before you choose an empty data folder.
 - An update is checked before it is installed.
 - Episodes in M4A format get their tags when they are downloaded.
+- Before a backup is restored, it is checked, and the present database is kept in the `config` folder as `absdatabase-before-restore-<date>.sqlite` (the last three).
+- Making an M4B file or writing tags does not begin if the drive has too little space. If the PC stops in the middle, the file is finished at the next start.
+- When tags are written with a backup, or an M4B file is made, originals with equal names in different folders (CD 1, CD 2) are all kept.
+- If the PC stops during a scan, or a file can not be read for a moment, the next scan makes it good.
+- Downloads as ZIP can have more than 4 GB.
+- If the server should crash, it is started again.
 
 **Installing**
 

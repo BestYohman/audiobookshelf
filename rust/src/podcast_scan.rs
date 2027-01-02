@@ -1,7 +1,7 @@
 //! Reads one podcast: its episodes, details and cover.
 use crate::db::db;
 use crate::json::{obj, same, Obj, J};
-use crate::scan::{kind_of, path_of, Changes, ScanItem, ScanLog};
+use crate::scan::{kind_of, path_of, Changes, ScanItem, ScanLog, Sound};
 use crate::util::{extname, title_ignore_prefix};
 use crate::{audio, book_scan, covers, html, items, library, podcasts};
 use anyhow::Result;
@@ -80,9 +80,11 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, log: &mut Sca
     let podcast = &loaded["media"];
     let podcast_id = podcast.s("id");
     let mut episodes = podcast.arr("podcastEpisodes").to_vec();
-    let (removed, modified, added) = (changes.removed_of("audio"), changes.modified_of("audio"), changes.added_of("audio"));
+    let played: Vec<Value> = episodes.iter().map(|e| e.g("audioFile").clone()).collect();
+    let sound = Sound::of(changes, &played, loaded.arr("libraryFiles"));
     let mut episodes_changed = false;
-    if !removed.is_empty() || !modified.is_empty() || !added.is_empty() {
+    if sound.has_changed() {
+        let Sound { removed, modified, added } = sound;
         let is_gone = |e: &Value| removed.iter().any(|r| path_of(r) == path_of(e.g("audioFile")) || r["ino"] == e.g("audioFile")["ino"]);
         for episode in episodes.iter().filter(|e| is_gone(e)) {
             podcasts::remove_episode_row(episode.s("id"))?;
@@ -90,9 +92,8 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, log: &mut Sca
             episodes_changed = true;
         }
         episodes.retain(|e| !is_gone(e));
-        let new_versions: Vec<Value> = modified.iter().map(|(_, new)| new.clone()).collect();
         let mut new_files = vec![];
-        for new in audio::examine_all(false, &new_versions, &item.found).await {
+        for new in audio::examine_all(false, &modified, &item.found).await {
             let found = episodes.iter_mut().find(|e| path_of(e.g("audioFile")) == path_of(&new) || e.g("audioFile")["ino"] == new["ino"]);
             let Some(episode) = found else {
                 new_files.push(new);

@@ -1,6 +1,6 @@
 //! The same SQLite database as the original, so both can open it.
 use crate::json::{num, Obj, J};
-use crate::{cfg::cfg, error, info, warn};
+use crate::{cfg::cfg, error, info, warn, work::blocking};
 use anyhow::{bail, Context, Result};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::functions::FunctionFlags;
@@ -180,14 +180,6 @@ fn row_to_obj(row: &Row, columns: &[(String, Kind)]) -> rusqlite::Result<Obj> {
     Ok(out)
 }
 
-/// Queries may take a moment. This lets other requests go on in the meantime.
-fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
-        _ => f(),
-    }
-}
-
 /// Letters without accents, for searching
 pub fn unaccent(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -259,6 +251,19 @@ fn like(pattern: &str, value: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '%')
+}
+
+/// Takes back what was not saved. Without this, everything later would belong to the same changes, and would be lost with them.
+struct Unfinished<'a>(&'a Connection);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_autocommit() {
+            if let Err(error) = self.0.execute_batch("ROLLBACK") {
+                error!("[Database] The changes can not be taken back: {error}");
+            }
+        }
+    }
 }
 
 impl Db {
@@ -403,17 +408,15 @@ impl Db {
     pub fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         blocking(|| {
             let conn = self.conn.lock();
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            match f() {
-                Ok(value) => {
-                    conn.execute_batch("COMMIT")?;
-                    Ok(value)
-                }
-                Err(error) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(error)
-                }
+            if !conn.is_autocommit() {
+                // A part of another one, which ends it
+                return f();
             }
+            conn.execute_batch("BEGIN IMMEDIATE").context("The database can not be changed")?;
+            let _unfinished = Unfinished(&conn);
+            let value = f()?;
+            conn.execute_batch("COMMIT").context("The changes can not be saved in the database")?;
+            Ok(value)
         })
     }
 }
@@ -434,6 +437,7 @@ pub fn path() -> String {
 /// Opens the database, and makes a new one if there is none
 pub fn init() -> Result<()> {
     let path = path();
+    crate::migrate::finish(&path)?;
     let is_new = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0;
     info!("[Database] Initializing db at \"{path}\"");
     if is_new {
@@ -477,22 +481,47 @@ fn clean_up() -> Result<()> {
     Ok(())
 }
 
-/// Replaces everything in the database with the content of another file. If something goes wrong, nothing changes.
+/// Replaces everything in the database with the content of another file, which may be from an older version.
+/// The file is checked and brought into the form of today before anything changes.
 pub fn restore(from: &str) -> Result<()> {
+    crate::migrate::run(from).context("The database in the backup can not be used")?;
+    let source = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = source.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    anyhow::ensure!(check == "ok", "The database in the backup is damaged: {check}");
+
+    let guard = db().lock();
+    keep_copy(&guard)?;
+    let mut target = Connection::open(path())?;
+    target.busy_timeout(std::time::Duration::from_secs(10))?;
     {
-        let source = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        source.query_row("SELECT COUNT(*) FROM libraries", [], |_| Ok(())).context("This is not a database of Audiobookshelf")?;
-        let _guard = db().lock();
-        let mut target = Connection::open(path())?;
-        target.busy_timeout(std::time::Duration::from_secs(10))?;
-        rusqlite::backup::Backup::new(&source, &mut target)?.run_to_completion(10_000, std::time::Duration::ZERO, None)?;
+        use rusqlite::backup::{Backup, StepResult};
+        let copy = Backup::new(&source, &mut target)?;
+        let start = std::time::Instant::now();
+        loop {
+            match copy.step(10_000)? {
+                StepResult::Done => break,
+                StepResult::More => {}
+                _ if start.elapsed().as_secs() > 60 => bail!("Another program uses the database"),
+                _ => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
     }
-    info!("[Database] The content of \"{from}\" is in place");
-    let old = db();
-    let _guard = old.lock();
-    init()?;
-    // The connection from before stays open, but without memory
-    let _ = _guard.execute_batch("PRAGMA shrink_memory;");
+    info!("[Database] The content of the backup is in place");
+    clean_up()
+}
+
+/// The database before a backup is restored, in case that it was the wrong one. The last three are kept.
+fn keep_copy(conn: &Connection) -> Result<()> {
+    const START: &str = "absdatabase-before-restore-";
+    let folder = cfg().config.trim_end_matches('/');
+    let name = format!("{START}{}.sqlite", chrono::Local::now().format("%Y-%m-%dT%H%M%S"));
+    conn.backup(rusqlite::MAIN_DB, format!("{folder}/{name}"), None).context("The present database can not be copied")?;
+    info!("[Database] The database from before is kept as \"{folder}/{name}\"");
+    let mut names: Vec<String> = std::fs::read_dir(folder)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(START)).collect();
+    names.sort();
+    for old in names.iter().rev().skip(3) {
+        let _ = std::fs::remove_file(format!("{folder}/{old}"));
+    }
     Ok(())
 }
 

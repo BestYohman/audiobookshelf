@@ -158,7 +158,7 @@ fn add_downloads(item: &Obj, episodes: &[Value], automatic: bool) {
         }
         queue.current = Some(download);
         drop(queue);
-        tokio::spawn(work());
+        crate::work::spawn(work());
     }
 }
 
@@ -240,7 +240,7 @@ async fn add_episode(download: &Download, target: &str) -> Result<bool> {
     let file = files::library_file(target, basename(target))?;
     let Some(mut audio_file) = audio::examine(false, &file, &Obj::new()).await else { return Ok(false) };
     audio_file["index"] = 1.into();
-    let _turn = scan::STEP.lock().await;
+    let _turn = crate::work::STEP.lock().await;
     let item = library::load_item(&download.item_id)?.context("The podcast is gone")?;
     let podcast_id = item.s("mediaId");
     let e = &download.episode;
@@ -495,7 +495,7 @@ pub async fn create_from_opml(req: Req) -> Res {
     }
     let (Some(library_id), Some(folder_id)) = (req.body.opt("libraryId"), req.body.opt("folderId")) else { return text(400, "Invalid request body. \"libraryId\" and \"folderId\" are required") };
     let Some(folder) = db().get("libraryFolders", folder_id)?.filter(|f| f.s("libraryId") == library_id) else { return text(404, "Folder not found") };
-    tokio::spawn(import(req.body.strings("feeds"), folder.into(), req.body.b("autoDownloadEpisodes")));
+    crate::work::spawn(import(req.body.strings("feeds"), folder.into(), req.body.b("autoDownloadEpisodes")));
     ok()
 }
 

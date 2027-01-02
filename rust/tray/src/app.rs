@@ -7,9 +7,11 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -58,6 +60,7 @@ thread_local! {
     /// The last notification was about a problem
     static PROBLEM_SHOWN: Cell<bool> = const { Cell::new(false) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static LAST_KEY: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 fn window() -> HWND {
@@ -96,16 +99,20 @@ pub fn is_running() -> bool {
     SERVER.with_borrow(|s| s.is_some())
 }
 
-fn start_server() {
-    if is_running() {
-        return;
-    }
+fn start_process() -> bool {
     match Server::start() {
-        Ok(server) => {
-            SERVER.set(Some(server));
-            balloon("The server was started", NIIF_INFO);
+        Ok(server) => SERVER.set(Some(server)),
+        Err(problem) => {
+            show_error(null_mut(), &problem);
+            return false;
         }
-        Err(problem) => show_error(null_mut(), &problem),
+    }
+    true
+}
+
+fn start_server() {
+    if !is_running() && start_process() {
+        balloon("The server was started", NIIF_INFO);
     }
 }
 
@@ -323,7 +330,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
     match message {
         WM_ICON => match (lparam & 0xFFFF) as u32 {
             WM_CONTEXTMENU => show_menu((wparam & 0xFFFF) as i16 as i32, ((wparam >> 16) & 0xFFFF) as i16 as i32),
-            WM_LBUTTONDBLCLK | NIN_KEYSELECT => open_page(),
+            WM_LBUTTONDBLCLK => open_page(),
+            // Windows reports Enter twice
+            NIN_KEYSELECT if LAST_KEY.replace(Some(Instant::now())).is_none_or(|t| t.elapsed() > Duration::from_millis(700)) => open_page(),
             NIN_BALLOONUSERCLICK if PROBLEM_SHOWN.get() => dialogs::show_logs(),
             NIN_BALLOONUSERCLICK => open_page(),
             _ => {}
@@ -333,11 +342,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             dialogs::update_logs();
         }
         WM_ENDED => {
-            let current = SERVER.with_borrow(|s| s.as_ref().is_some_and(|s| s.id() as usize == wparam));
-            if current {
+            let current = SERVER.with_borrow(|s| s.as_ref().filter(|s| s.id() as usize == wparam).map(Server::has_run_for));
+            if let Some(time) = current {
                 SERVER.set(None);
                 match lparam {
                     0 => balloon("The server has ended", NIIF_INFO),
+                    // If it ends again soon after this, it would not help
+                    code if time > Duration::from_secs(600) => {
+                        log(&format!("The server has ended after {} minutes with code {code}", time.as_secs() / 60));
+                        if start_process() {
+                            balloon("The server has ended because of a problem and was started again. \"Server Messages\" in the menu says more.", NIIF_ERROR);
+                        }
+                    }
                     code => balloon(&format!("The server has ended because of a problem (code {code}). \"Server Messages\" in the menu says more."), NIIF_ERROR),
                 }
             }
@@ -355,11 +371,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
         }
         WM_CLOSE => quit(),
         // Windows shuts down or the user signs out
-        WM_QUERYENDSESSION => return 1,
+        WM_QUERYENDSESSION => {
+            // Windows shows this if it takes longer
+            ShutdownBlockReasonCreate(window, wide("Audiobookshelf saves the last changes").as_ptr());
+            return 1;
+        }
         WM_ENDSESSION => {
             if wparam != 0 {
                 stop_server();
             }
+            ShutdownBlockReasonDestroy(window);
         }
         WM_DESTROY => PostQuitMessage(0),
         _ if message != 0 && message == TASKBAR_CREATED.get() => show_icon(),

@@ -6,11 +6,12 @@ use crate::json::{num, Obj, J};
 use crate::library::{author_names, load_item, used_files};
 use crate::tasks::{self, Task};
 use crate::util::{basename, dirname, extname, join, posix};
-use crate::{debug, error, files, info, library, net, socket, warn};
-use anyhow::{Context, Result};
+use crate::{error, files, info, library, net, socket, warn};
+use anyhow::{anyhow, ensure, Context, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -56,12 +57,112 @@ fn tag_file(tags: &Value, chapters: &[Value]) -> String {
     out
 }
 
-/// Writes over a file that is there already, so that it keeps its number
+// A new version of a file is written over the old one, so that the file keeps its number. What is to do is noted before
+// the old file is touched. If the computer stops in the middle, it is finished at the next start.
+
+const NOTE: &str = ".todo";
+
 fn copy_into(from: &str, to: &str) -> std::io::Result<()> {
     let mut source = std::fs::File::open(from)?;
     let mut target = std::fs::OpenOptions::new().write(true).truncate(true).open(to)?;
     std::io::copy(&mut source, &mut target)?;
     target.sync_all()
+}
+
+fn state_of(path: &str) -> Value {
+    files::stat(path).map_or(Value::Null, |s| json!([s.size, s.mtime]))
+}
+
+/// Writes `new` over `old`. After that `old` gets the name `name`, and the files in `remove` go away.
+fn hand_over(new: &str, old: &str, name: Option<&str>, remove: &[String]) -> Result<()> {
+    let more = files::size_of(new) - files::size_of(old);
+    if let Some(free) = files::free_space(dirname(old)).filter(|_| more > 0) {
+        ensure!(more as u64 + 32 * 1024 * 1024 <= free, "There is not enough space on the drive of \"{old}\". The new file needs {} MB more", more / 1_000_000 + 33);
+    }
+    let note = format!("{new}{NOTE}");
+    std::fs::OpenOptions::new().write(true).open(new)?.sync_all()?;
+    let todo = json!({ "new": new, "old": old, "before": state_of(old), "name": name, "remove": remove });
+    std::fs::File::create(&note).and_then(|mut f| f.write_all(todo.to_string().as_bytes()).and_then(|_| f.sync_all())).with_context(|| format!("Failed to write \"{note}\""))?;
+    finish(&note, &todo)
+}
+
+fn finish(note: &str, todo: &Value) -> Result<()> {
+    let (new, old, name) = (todo.s("new"), todo.s("old"), todo.opt("name").filter(|n| *n != todo.s("old")));
+    // Without the old file this was nearly done
+    if !name.is_some_and(|name| !files::exists(old) && files::exists(name)) {
+        copy_into(new, old).with_context(|| format!("\"{old}\" can not be written"))?;
+        if let Some(name) = name {
+            std::fs::rename(old, name).with_context(|| format!("\"{old}\" can not get the name \"{name}\""))?;
+        }
+    }
+    for path in todo.arr("remove").iter().filter_map(Value::as_str) {
+        files::remove(path);
+    }
+    files::remove(note);
+    files::remove(new);
+    Ok(())
+}
+
+/// If a file is still as it was when this program stopped, and was not replaced by somebody since then
+fn is_unfinished(todo: &Value) -> bool {
+    let (new, old) = (todo.s("new"), todo.s("old"));
+    if !files::exists(old) {
+        return todo.opt("name").is_some_and(files::exists);
+    }
+    let start = |path: &str| {
+        let mut data = vec![];
+        let _ = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut data));
+        data
+    };
+    let (now, wanted) = (start(old), start(new));
+    // After a power cut a part can be empty
+    state_of(old) == todo["before"] || (files::size_of(old) <= files::size_of(new) && (wanted.starts_with(&now) || now.iter().all(|b| *b == 0)))
+}
+
+/// Ends what was stopped the last time. Returns the items whose files have changed.
+pub fn finish_work() -> Vec<String> {
+    let mut changed = vec![];
+    for folder in std::fs::read_dir(metadata_path(&["cache", "items"])).into_iter().flatten().flatten().map(|e| e.path()) {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let (path, name) = (posix(&entry.path()), entry.file_name().to_string_lossy().into_owned());
+            if !name.ends_with(NOTE) {
+                if (name.starts_with("tagged-") || name.starts_with("encoding")) && !files::exists(&format!("{path}{NOTE}")) {
+                    files::remove(&path);
+                }
+                continue;
+            }
+            let todo: Value = std::fs::read(&path).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
+            let old = todo.s("old");
+            if old.is_empty() {
+                // Nothing had begun yet
+                files::remove(&path);
+            } else if !files::exists(dirname(old)) {
+                warn!("[Tools] The new version of \"{old}\" is not in place yet, as its folder can not be reached. It is tried again at the next start");
+            } else if !is_unfinished(&todo) {
+                warn!("[Tools] \"{old}\" has changed since its new version was made, so it stays as it is");
+                files::remove(todo.s("new"));
+                files::remove(&path);
+            } else if let Err(err) = finish(&path, &todo) {
+                error!("[Tools] The new version of \"{old}\" is not in place yet: {err:#}. It is tried again at the next start");
+            } else {
+                info!("[Tools] The new version of \"{old}\" is in place. This was not finished the last time");
+                changed.extend(folder.file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    changed
+}
+
+/// Removes the files of items that are only kept for a while, but not those that are still needed
+pub fn purge_items() {
+    for folder in std::fs::read_dir(metadata_path(&["cache", "items"])).into_iter().flatten().flatten().map(|e| posix(&e.path())) {
+        let is_needed = std::fs::read_dir(&folder).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(NOTE));
+        if is_needed {
+            warn!("[CacheManager] \"{folder}\" stays, as a new version of a file in it is not in place yet");
+        } else {
+            files::remove(&folder);
+        }
+    }
 }
 
 fn is_writable_dir(path: &str) -> bool {
@@ -71,8 +172,8 @@ fn is_writable_dir(path: &str) -> bool {
     works
 }
 
-/// Puts tags, chapters and a cover into a file. `temp` is a folder for the new version.
-async fn write_tags(file: &str, temp: &str, cover: Option<&str>, tag_path: &str, track: i64, kind: &str, duration: f64, progress: impl Fn(f64), stop: Option<&Notify>) -> Result<(), Failed> {
+/// Makes a new version of a file with tags, chapters and a cover, in the folder `temp`. Returns its path.
+async fn write_tags(file: &str, temp: &str, cover: Option<&str>, tag_path: &str, track: i64, kind: &str, duration: f64, progress: impl Fn(f64), stop: Option<&Notify>) -> Result<String, Failed> {
     let ext = extname(file);
     let new = format!("{temp}/tagged-{}{ext}", uuid::Uuid::new_v4());
     let mut a = args(&["-i", file, "-i", tag_path]);
@@ -102,9 +203,19 @@ async fn write_tags(file: &str, temp: &str, cover: Option<&str>, tag_path: &str,
         files::remove(&new);
         return Err(err);
     }
-    // If this fails in the middle, the new version stays in the folder for temporary files
-    tokio::task::block_in_place(|| copy_into(&new, file)).map_err(|err| Failed::Error(format!("\"{file}\" can not be written, its new version is \"{new}\": {err}")))?;
-    files::remove(&new);
+    Ok(new)
+}
+
+/// Where the original of a file is kept. Files in different folders can have the same name.
+fn backup_path(cache: &str, file: &Value) -> String {
+    let rel = file["metadata"].s("relPath");
+    let is_inside = !rel.is_empty() && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    join(cache, if is_inside { rel } else { basename(crate::scan::path_of(file)) })
+}
+
+fn back_up(path: &str, backup: &str) -> Result<()> {
+    std::fs::create_dir_all(dirname(backup))?;
+    std::fs::copy(path, backup).with_context(|| format!("Failed to copy \"{path}\" to \"{backup}\""))?;
     Ok(())
 }
 
@@ -151,7 +262,7 @@ async fn merge(item: Obj, user_id: String, options: HashMap<String, String>) {
     info!("Start m4b encode for {id} - TaskId: {}", task.id());
     let result = make_m4b(&item, &used, &cache, &folder, &target, &options, &stop).await;
     MERGES.lock().remove(&id);
-    for name in ["ffmetadata.txt", "files.txt", "encoding.m4b"] {
+    for name in ["ffmetadata.txt", "files.txt"] {
         files::remove(&join(&cache, name));
     }
     match result {
@@ -177,7 +288,8 @@ async fn make_m4b(item: &Obj, used: &[Value], cache: &str, folder: &str, target:
     if !is_writable_dir(folder) {
         return Err(tasks::text("Target directory is not writable", "MessageTaskTargetDirectoryNotWritable", &[]));
     }
-    let (tag_path, list, temp) = (join(cache, "ffmetadata.txt"), join(cache, "files.txt"), join(cache, "encoding.m4b"));
+    // The name can not be the one of a track, as the originals are kept in the same folder
+    let (tag_path, list, temp) = (join(cache, "ffmetadata.txt"), join(cache, "files.txt"), join(cache, &format!("encoding-{}.m4b", uuid::Uuid::new_v4())));
     files::write_text(&tag_path, &tag_file(&tags_for_files(item, 1), book.arr("chapters"))).map_err(|err| {
         error!("[AbMergeManager] {err:#}");
         tasks::text("Failed to write metadata file", "MessageTaskFailedToWriteMetadataFile", &[])
@@ -216,39 +328,54 @@ async fn make_m4b(item: &Obj, used: &[Value], cache: &str, folder: &str, target:
     .await;
     match result {
         Ok(()) => used[at..].iter().for_each(|file| track_event("track_finished", id, file, None)),
-        Err(Failed::Stopped) => return Err(stopped()),
-        Err(Failed::Error(_)) => return Err(failed()),
+        Err(why) => {
+            files::remove(&temp);
+            return Err(if why == Failed::Stopped { stopped() } else { failed() });
+        }
     }
-    match write_tags(&temp, cache, book.opt("coverPath"), &tag_path, 1, "audio/mp4", total, |p| task_progress(id, 95.0 + p * 0.05), Some(stop)).await {
-        Ok(()) => {}
+    let tagged = write_tags(&temp, cache, book.opt("coverPath"), &tag_path, 1, "audio/mp4", total, |p| task_progress(id, 95.0 + p * 0.05), Some(stop)).await;
+    files::remove(&temp);
+    let new = match tagged {
+        Ok(new) => new,
         Err(Failed::Stopped) => return Err(stopped()),
         Err(Failed::Error(err)) => {
             error!("[AbMergeManager] {err}");
             return Err(tasks::text("Failed to embed metadata in file encoding.m4b", "MessageTaskFailedToEmbedMetadataInFile", &[basename(target)]));
         }
-    }
+    };
     // Nothing of the original goes before the new file is complete
-    tokio::task::block_in_place(|| put_in_place(used, cache, &temp, target)).map_err(|err| {
+    put_in_place(used, cache, &new, target).await.map_err(|err| {
         error!("[AbMergeManager] Failed to move the m4b file to \"{target}\": {err:#}");
         tasks::text("Failed to move m4b file", "MessageTaskFailedToMoveM4bFile", &[])
     })
 }
 
-fn put_in_place(used: &[Value], cache: &str, temp: &str, target: &str) -> Result<()> {
+async fn put_in_place(used: &[Value], cache: &str, new: &str, target: &str) -> Result<()> {
+    let is_target = |path: &str| path == target || files::is_same(path, target);
+    let saved = (|| {
+        for file in used {
+            back_up(crate::scan::path_of(file), &backup_path(cache, file))?;
+        }
+        // Another file with this name, which the book does not play
+        if files::exists(target) && !used.iter().any(|f| is_target(crate::scan::path_of(f))) {
+            back_up(target, &join(cache, &format!("before/{}", basename(target))))?;
+        }
+        Ok(())
+    })();
     let first = crate::scan::path_of(&used[0]);
-    for file in used {
-        let path = crate::scan::path_of(file);
-        let backup = join(cache, basename(path));
-        debug!("[AbMergeManager] Backing up original track \"{path}\" to {backup}");
-        std::fs::copy(path, &backup).with_context(|| format!("Failed to copy \"{path}\""))?;
-    }
+    let others: Vec<String> = used[1..].iter().map(|f| f["metadata"].str("path")).filter(|p| !is_target(p)).collect();
+    let _turn = crate::work::write_turn().await;
     // The first file becomes the new one, so that the book keeps its number
-    copy_into(temp, first)?;
-    std::fs::rename(first, target)?;
-    for path in used.iter().map(crate::scan::path_of).filter(|p| *p != first && *p != target) {
-        files::remove(path);
+    let Err(err) = saved.and_then(|_| hand_over(new, first, Some(target), &others)) else { return Ok(()) };
+    let note = format!("{new}{NOTE}");
+    if files::exists(&note) {
+        if let Err(problem) = copy_into(&backup_path(cache, &used[0]), first) {
+            return Err(err.context(format!("The new file is finished at the next start, as the original can not be put back either ({problem}). The originals are in \"{cache}\"")));
+        }
+        files::remove(&note);
     }
-    Ok(())
+    files::remove(new);
+    Err(err.context("The files of the book are as before"))
 }
 
 fn book_of(req: &Req) -> Result<Obj, Fail> {
@@ -276,7 +403,7 @@ pub async fn encode_m4b(req: Req) -> Res {
         return text(400, "Audiobook is already processing");
     }
     let user = req.user().id().to_string();
-    tokio::spawn(merge(item, user, req.query.clone()));
+    crate::work::spawn(merge(item, user, req.query.clone()));
     ok()
 }
 
@@ -329,7 +456,7 @@ fn add_tag_job(job: TagJob) {
     }
     queue.current = Some(job);
     drop(queue);
-    tokio::spawn(async {
+    crate::work::spawn(async {
         loop {
             let job = TAGS.lock().current.clone();
             let Some(job) = job else { break };
@@ -397,16 +524,29 @@ async fn embed_all(item: &Obj, used: &[Value], job: &TagJob) -> Result<(), Value
         let share = file.f("duration") / total;
         track_event("track_started", id, file, None);
         if job.backup {
-            let copied = tokio::task::block_in_place(|| std::fs::copy(path, join(&cache, name)));
-            copied.map_err(|_| tasks::text(format!("Failed to backup audio file \"{name}\""), "MessageTaskFailedToBackupAudioFile", &[name]))?;
+            back_up(path, &backup_path(&cache, file)).map_err(|err| {
+                error!("[AudioMetadataManager] {err:#}");
+                tasks::text(format!("Failed to backup audio file \"{name}\""), "MessageTaskFailedToBackupAudioFile", &[name])
+            })?;
         }
         let progress = |p: f64| {
             task_progress(id, done + p * share);
             track_event("track_progress", id, file, Some(p));
         };
-        let result = write_tags(path, &cache, book.opt("coverPath"), &tag_path, file.i("index"), kind, file.f("duration"), progress, None).await;
+        let result = match write_tags(path, &cache, book.opt("coverPath"), &tag_path, file.i("index"), kind, file.f("duration"), progress, None).await {
+            Ok(new) => {
+                let _turn = crate::work::write_turn().await;
+                hand_over(&new, path, None, &[]).inspect_err(|_| {
+                    // With a note it is finished at the next start
+                    if !files::exists(&format!("{new}{NOTE}")) {
+                        files::remove(&new);
+                    }
+                })
+            }
+            Err(why) => Err(anyhow!("{why:?}")),
+        };
         if let Err(err) = result {
-            error!("[AudioMetadataManager] Failed to tag audio file \"{path}\": {err:?}");
+            error!("[AudioMetadataManager] Failed to tag audio file \"{path}\": {err:#}");
             return Err(tasks::text(format!("Failed to embed metadata in file \"{name}\""), "MessageTaskFailedToEmbedMetadataInFile", &[name]));
         }
         info!("[AudioMetadataManager] Successfully tagged audio file \"{path}\"");

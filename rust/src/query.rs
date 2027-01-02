@@ -25,6 +25,9 @@ impl Where {
     pub fn params(&self) -> Vec<Sql> {
         self.params.clone()
     }
+    pub fn is_everything(&self) -> bool {
+        self.parts.is_empty()
+    }
     pub fn sql(&self) -> String {
         if self.parts.is_empty() {
             return "1".into();

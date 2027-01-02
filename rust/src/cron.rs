@@ -73,7 +73,7 @@ async fn run(job: Job) {
 }
 
 pub fn start() {
-    tokio::spawn(async {
+    crate::work::spawn(async {
         let mut all: Vec<(Cron, Job, Option<DateTime<Local>>)> = vec![];
         let mut reload = true;
         loop {
@@ -87,7 +87,7 @@ pub fn start() {
             for (cron, job, next) in all.iter_mut() {
                 if next.is_some_and(|n| n <= now) {
                     *next = cron.find_next_occurrence(&now, false).ok();
-                    tokio::spawn(run(job.clone()));
+                    crate::work::spawn(run(job.clone()));
                 }
             }
             if let Err(err) = share::close_expired() {

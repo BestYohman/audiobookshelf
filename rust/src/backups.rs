@@ -4,11 +4,12 @@ use crate::db::{db, now};
 use crate::http::{code, json, ok, replace_header, send_file, text, Fail, Req, Res};
 use crate::json::J;
 use crate::util::{basename, dirname, extname, join, posix, sanitize_filename};
-use crate::{cron, debug, error, files, info, notifications, settings, socket, users, warn};
+use crate::{cron, debug, error, files, info, notifications, scan, settings, socket, users, warn, work};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::time::Duration;
 use zip::write::SimpleFileOptions;
 use zip::ZipArchive;
 
@@ -152,32 +153,47 @@ fn write_zip(path: &str, database: &str, details: &str) -> Result<()> {
     Ok(())
 }
 
-/// Puts the content of a backup in place
-fn restore(path: &str) -> Result<()> {
+/// Puts the content of a backup in place. Returns how many pictures and details could not be written.
+fn restore(path: &str) -> Result<usize> {
     let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
-    let temp = format!("{}/absdatabase-temp.sqlite", cfg().config.trim_end_matches('/'));
+    // A folder of its own, as an older database gets a new file beside it
+    let folder = metadata_path(&["tmp", &format!("restore-{}", uuid::Uuid::new_v4())]);
     let result = (|| {
+        std::fs::create_dir_all(&folder).with_context(|| format!("Failed to make the folder \"{folder}\""))?;
+        let temp = join(&folder, DATABASE);
         let mut entry = zip.by_name(DATABASE).context("There is no database in the backup")?;
-        std::io::copy(&mut entry, &mut File::create(&temp)?)?;
+        std::io::copy(&mut entry, &mut File::create(&temp)?).context("The database can not be unpacked")?;
         crate::db::restore(&temp)
     })();
-    files::remove(&temp);
+    files::remove(&folder);
     result?;
+    // From here on the new database counts, so nothing may stop the rest
+    let mut problems = 0;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
-        let Some(name) = entry.enclosed_name().map(|p| posix(&p)).filter(|_| entry.is_file()) else { continue };
-        let Some((name, rest)) = name.strip_prefix("metadata-").and_then(|n| n.split_once('/')) else { continue };
-        if name != "items" && name != "authors" {
-            continue;
+        if let Err(err) = restore_file(&mut zip, i) {
+            error!("[BackupManager] {err:#}");
+            problems += 1;
         }
-        let target = metadata_path(&[name, rest]);
-        std::fs::create_dir_all(dirname(&target))?;
-        std::io::copy(&mut entry, &mut File::create(&target).with_context(|| format!("Failed to write \"{target}\""))?)?;
     }
-    settings::load()?;
     users::clear_cache();
+    settings::load()?;
     crate::auth::init()?;
-    crate::covers::purge_all()
+    crate::covers::purge_all()?;
+    Ok(problems)
+}
+
+/// Writes one of the pictures and details, which are beside the database
+fn restore_file(zip: &mut ZipArchive<BufReader<File>>, i: usize) -> Result<()> {
+    let mut entry = zip.by_index(i)?;
+    let Some(name) = entry.enclosed_name().map(|p| posix(&p)).filter(|_| entry.is_file()) else { return Ok(()) };
+    let Some((name, rest)) = name.strip_prefix("metadata-").and_then(|n| n.split_once('/')) else { return Ok(()) };
+    if name != "items" && name != "authors" {
+        return Ok(());
+    }
+    let target = metadata_path(&[name, rest]);
+    std::fs::create_dir_all(dirname(&target))?;
+    File::create(&target).and_then(|mut file| std::io::copy(&mut entry, &mut file)).with_context(|| format!("Failed to write \"{target}\""))?;
+    Ok(())
 }
 
 // API
@@ -217,15 +233,26 @@ pub async fn apply(req: Req) -> Res {
     let path = backup.str("fullPath");
     info!("[BackupManager] Applying backup at \"{path}\"");
     let _running = RUNNING.lock().await;
-    let _scan = crate::scan::STEP.lock().await;
+    // A scan knows the books from before, and would add those of the backup a second time
+    let Some(_no_scans) = scan::pause(Duration::from_secs(60)).await else {
+        return text(500, "A library is scanned at the moment. Please try again when this is done");
+    };
+    let turn = work::write_turn().await;
     let result = tokio::task::spawn_blocking(move || restore(&path)).await.map_err(anyhow::Error::from).and_then(|r| r);
-    if let Err(err) = result {
-        error!("[BackupManager] Failed to apply the backup: {err:#}");
-        return text(500, format!("Failed to apply the backup: {err}"));
-    }
+    drop(turn);
+    let problems = match result {
+        Ok(problems) => problems,
+        Err(err) => {
+            error!("[BackupManager] Failed to apply the backup: {err:#}");
+            return text(500, format!("Failed to apply the backup: {err:#}"));
+        }
+    };
     cron::restart();
     crate::watch::restart();
     socket::emit("backup_applied", Value::Null);
+    if problems > 0 {
+        return text(500, format!("The backup was applied, but {problems} covers or other files could not be written. The logs have their names"));
+    }
     ok()
 }
 

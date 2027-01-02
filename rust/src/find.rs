@@ -488,9 +488,9 @@ pub async fn match_library(library: Obj) {
     if library.s("mediaType") == "podcast" {
         return error!("[Scanner] matchLibraryItems: Match all not supported for podcasts yet");
     }
-    if !scan::begin(id) {
+    let Some(running) = scan::begin(id) else {
         return error!("[Scanner] Library \"{name}\" is already scanning");
-    }
+    };
     let mut task = Task::start("library-match-all", tasks::text(format!("Matching books in \"{name}\""), "MessageTaskMatchingBooksInLibrary", &[name]), Value::Null, true, json!({ "libraryId": id }), None);
     let ids = db().texts("SELECT id FROM libraryItems WHERE libraryId = ? ORDER BY createdAt, id", crate::p![id]).unwrap_or_default();
     let settings = &library["settings"];
@@ -513,7 +513,7 @@ pub async fn match_library(library: Obj) {
             Err(err) => error!("[Scanner] matchLibraryItems: \"{}\": {err:#}", book.s("title")),
         }
     }
-    scan::end(id);
+    drop(running);
     if ids.is_empty() {
         return task.fail(tasks::text("No items found", "MessageNoItemsFound", &[]));
     }

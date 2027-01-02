@@ -6,39 +6,97 @@ use crate::folders::{self, Group};
 use crate::json::{obj, same, Obj, J};
 use crate::tasks::{self, Task};
 use crate::util::{self, basename, elapsed_pretty, file_type, format_of};
-use crate::{book_scan, debug, error, info, libraries, library, p, podcast_scan, socket, upgrade, warn, watch};
+use crate::work::{self, STEP};
+use crate::{audio, book_scan, debug, error, info, libraries, library, p, podcast_scan, socket, upgrade, warn, watch};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rusqlite::types::Value as Sql;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
+use std::time::Duration;
 
-/// One book at a time. A scan, the watcher and a click on "Scan" can take turns.
-pub static STEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[derive(Default)]
+struct Run {
+    cancelled: bool,
+    /// Somebody asked for a scan in the meantime. Files may have come that this one has passed already. True is a forced one.
+    again: Option<bool>,
+}
 
-/// Libraries that are scanned now, and if the scan should stop
-static RUNNING: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+/// Libraries that are scanned or matched now
+static RUNNING: LazyLock<Mutex<HashMap<String, Run>>> = LazyLock::new(Default::default);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn cancel(library_id: &str) {
-    if let Some(stop) = RUNNING.lock().get_mut(library_id) {
-        *stop = true;
+    if let Some(run) = RUNNING.lock().get_mut(library_id) {
+        *run = Run { cancelled: true, again: None };
     }
 }
 
+pub fn cancel_all() {
+    RUNNING.lock().values_mut().for_each(|run| *run = Run { cancelled: true, again: None });
+}
+
 pub fn is_cancelled(library_id: &str) -> bool {
-    RUNNING.lock().get(library_id).copied().unwrap_or(false)
+    RUNNING.lock().get(library_id).is_some_and(|run| run.cancelled)
 }
 
-/// Only one scan or match of a library at a time. Returns false if one is running.
-pub fn begin(library_id: &str) -> bool {
+/// A library that is scanned or matched until this is dropped
+pub struct Running(String);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let run = RUNNING.lock().remove(&self.0).unwrap_or_default();
+        if let Some(force) = run.again.filter(|_| may_begin()) {
+            let id = self.0.clone();
+            info!("[LibraryScanner] Library {id} is scanned again, as somebody asked for it in the meantime");
+            scan_later(id, force);
+        }
+    }
+}
+
+fn may_begin() -> bool {
+    !work::is_stopping() && !PAUSED.load(Ordering::Relaxed)
+}
+
+/// Only one scan or match of a library at a time. Returns None if one is running.
+pub fn begin(library_id: &str) -> Option<Running> {
     let mut running = RUNNING.lock();
-    !running.contains_key(library_id) && running.insert(library_id.to_string(), false).is_none()
+    if running.contains_key(library_id) || !may_begin() {
+        return None;
+    }
+    running.insert(library_id.to_string(), Run::default());
+    Some(Running(library_id.to_string()))
 }
 
-pub fn end(library_id: &str) {
-    RUNNING.lock().remove(library_id);
+fn scan_later(library_id: String, force: bool) {
+    work::spawn(async move { scan_library(&library_id, force).await });
+}
+
+/// No scan begins as long as this exists
+pub struct Pause(());
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        PAUSED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Ends all scans. Returns None if one of them does not end in time.
+pub async fn pause(patience: Duration) -> Option<Pause> {
+    PAUSED.store(true, Ordering::Relaxed);
+    let pause = Pause(());
+    cancel_all();
+    let start = std::time::Instant::now();
+    while !RUNNING.lock().is_empty() {
+        if start.elapsed() > patience {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Some(pause)
 }
 
 // Report of a scan
@@ -228,6 +286,63 @@ impl Changes {
     pub fn modified_of(&self, kind: &str) -> Vec<&(Value, Value)> {
         self.modified.iter().filter(|(old, _)| kind_of(old) == kind).collect()
     }
+}
+
+/// Entries for sound that an item plays, next to the files that it has
+pub struct Sound {
+    pub removed: Vec<Value>,
+    /// Their new versions
+    pub modified: Vec<Value>,
+    pub added: Vec<Value>,
+}
+
+impl Sound {
+    /// What has changed, and what an earlier scan could not finish, because it was stopped or a file could not be read
+    pub fn of(changes: &Changes, played: &[Value], files: &[Value]) -> Sound {
+        let mut out = Sound {
+            removed: changes.removed_of("audio").into_iter().cloned().collect(),
+            modified: changes.modified_of("audio").into_iter().map(|(_, new)| new.clone()).collect(),
+            added: changes.added_of("audio"),
+        };
+        let is_in = |list: &[Value], file: &Value| list.iter().any(|f| path_of(f) == path_of(file));
+        let mut left: Vec<&Value> = files.iter().filter(|f| kind_of(f) == "audio").collect();
+        for old in played {
+            let at = left.iter().position(|f| path_of(f) == path_of(old)).or_else(|| left.iter().position(|f| f["ino"] == old["ino"]));
+            let Some(at) = at else {
+                if !is_in(&out.removed, old) && !files::exists(path_of(old)) {
+                    out.removed.push(old.clone());
+                }
+                continue;
+            };
+            let new = left.remove(at);
+            let (a, b) = (old.g("metadata"), new.g("metadata"));
+            let is_same = path_of(old) == path_of(new) && old["ino"] == new["ino"] && ["size", "mtimeMs"].iter().all(|key| same(a.g(key), b.g(key)));
+            if !is_same && !is_in(&out.modified, new) {
+                out.modified.push(new.clone());
+            }
+        }
+        let forgotten: Vec<Value> = left.into_iter().filter(|f| !is_in(&out.added, f) && !is_in(&out.modified, f)).cloned().collect();
+        out.added.extend(forgotten);
+        out
+    }
+
+    pub fn has_changed(&self) -> bool {
+        !self.removed.is_empty() || !self.modified.is_empty() || !self.added.is_empty()
+    }
+}
+
+/// If an earlier scan did not finish this item, and it can be done now
+async fn has_forgotten(row: &Obj, item: &ScanItem) -> Result<bool> {
+    let select = |file: &str| format!("SELECT {file}->>'$.ino' AS ino, {file}->>'$.metadata.path' AS path, {file}->>'$.metadata.size' AS size, {file}->>'$.metadata.mtimeMs' AS time");
+    let sql = if item.podcast { format!("{} FROM podcastEpisodes e WHERE e.podcastId = ?", select("e.audioFile")) } else { format!("{} FROM books b, json_each(b.audioFiles) a WHERE b.id = ?", select("a.value")) };
+    let played: Vec<Value> = db().all(&sql, p![row.s("mediaId")])?.into_iter().map(|f| json!({ "ino": f["ino"], "metadata": { "path": f["path"], "size": f["size"], "mtimeMs": f["time"] } })).collect();
+    let sound = Sound::of(&Changes::default(), &played, row.arr("libraryFiles"));
+    if !sound.has_changed() {
+        return Ok(false);
+    }
+    // A file that can still not be read does not change anything
+    let unknown = [sound.modified, sound.added].concat();
+    Ok(!sound.removed.is_empty() || !audio::examine_all(!item.podcast, &unknown, &item.found).await.is_empty())
 }
 
 /// Compares a row with the drive, and saves what is different. The row has the new values afterwards.
@@ -432,9 +547,12 @@ pub async fn scan_library(library_id: &str, force: bool) {
     if library.arr("folders").is_empty() {
         return warn!("[LibraryScanner] Library has no folders to scan \"{name}\"");
     }
-    if !begin(library_id) {
-        return error!("[LibraryScanner] Already scanning {library_id}");
-    }
+    let Some(running) = begin(library_id) else {
+        if let Some(run) = RUNNING.lock().get_mut(library_id).filter(|run| !run.cancelled) {
+            run.again = Some(force || run.again.unwrap_or(false));
+        }
+        return info!("[LibraryScanner] Library \"{name}\" is busy, so it is scanned after that");
+    };
     let precedence = library["settings"].g("metadataPrecedence").clone();
     let is_book = !libraries::is_podcast(&library);
     let last = library.g("extraData").g("lastScanMetadataPrecedence");
@@ -453,7 +571,6 @@ pub async fn scan_library(library_id: &str, force: bool) {
     let text = format!("{} ({})", results.text(), elapsed_pretty(elapsed as f64 / 1000.0));
     task.set("scanResults", json!({ "added": results.added, "updated": results.updated, "missing": results.missing, "elapsed": elapsed, "text": text }));
     log.info(format!("Scan of \"{name}\" ended: {text}"));
-    end(library_id);
     crate::memory::give_back();
     match outcome {
         Ok(true) => {
@@ -478,6 +595,7 @@ pub async fn scan_library(library_id: &str, force: bool) {
             task.fail(tasks::general_failure());
         }
     }
+    drop(running);
 }
 
 /// Returns false if the scan was stopped
@@ -524,7 +642,7 @@ async fn run_scan(library: &Obj, force: bool, results: &mut Results, log: &mut S
         taken[at] = true;
         let changes = compare(&mut row, &items[at], log)?;
         let mut updated = changes.any;
-        if force || changes.files() || changes.path {
+        if force || changes.files() || changes.path || has_forgotten(&row, &items[at]).await? {
             let different = rescan(&row, &items[at], &changes, settings, log).await.with_context(|| format!("while scanning \"{}\"", row.s("path")))?;
             updated = !force || different;
         }

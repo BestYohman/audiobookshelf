@@ -3,6 +3,7 @@ use crate::db::now;
 use crate::http::{Fail, Req};
 use crate::json::J;
 use crate::util::{self, basename, dirname, extname};
+use crate::zip_out::ZipOut;
 use crate::{debug, error, warn};
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -212,21 +213,19 @@ impl Write for ToBrowser {
 }
 
 fn write_zip(files: Vec<(String, String)>, out: ToBrowser) -> Result<()> {
-    let mut zip = zip::ZipWriter::new_stream(out);
+    let mut zip = ZipOut::new(out);
     for (path, name) in files {
-        let mut file = match std::fs::File::open(&path) {
+        let file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(err) => {
                 warn!("[DownloadManager] Archiver warning: {path}: {err}");
                 continue;
             }
         };
-        let large = file.metadata()?.len() > 0xf000_0000;
-        // Sound can not be compressed any further
-        zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(large))?;
-        std::io::copy(&mut file, &mut zip)?;
+        let about = stat(&path)?;
+        zip.add(&name, about.mtime, about.size as u64, file)?;
     }
-    zip.finish()?.into_inner().flush()?;
+    zip.finish()?.flush()?;
     Ok(())
 }
 
@@ -296,6 +295,32 @@ impl Drop for Upload {
     }
 }
 
+/// Bytes that are free on the drive of this folder
+#[cfg(unix)]
+pub fn free_space(folder: &str) -> Option<u64> {
+    let path = std::ffi::CString::new(folder).ok()?;
+    let mut out = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: the path ends with a zero, and `out` is read only if the call has filled it
+    let found = unsafe { (libc::statvfs(path.as_ptr(), out.as_mut_ptr()) == 0).then(|| out.assume_init()) }?;
+    // These are not as large on every system
+    #[allow(clippy::unnecessary_cast)]
+    Some(found.f_bavail as u64 * found.f_frsize as u64)
+}
+
+#[cfg(windows)]
+pub fn free_space(folder: &str) -> Option<u64> {
+    let path: Vec<u16> = folder.encode_utf16().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: the path ends with a zero, and the other two numbers are not wanted
+    let works = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (works != 0).then_some(free)
+}
+
+/// Two paths of one file, such as with other letters on Windows
+pub fn is_same(a: &str, b: &str) -> bool {
+    matches!((stat(a), stat(b)), (Ok(a), Ok(b)) if a.ino == b.ino && a.dev == b.dev)
+}
+
 fn temp_dir() -> String {
     crate::cfg::metadata_path(&["tmp"])
 }
@@ -303,8 +328,8 @@ fn temp_dir() -> String {
 /// Files of a stopped upload of the last time
 pub fn clean_temp_dir() {
     for entry in std::fs::read_dir(temp_dir()).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with("tmp-") && entry.path().is_file() {
-            let _ = std::fs::remove_file(entry.path());
+        if ["tmp-", "restore-"].iter().any(|start| entry.file_name().to_string_lossy().starts_with(start)) {
+            remove(&crate::util::posix(&entry.path()));
         }
     }
 }

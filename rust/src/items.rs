@@ -3,7 +3,7 @@ use crate::db::{db, list, marks};
 use crate::http::{attachment, code, content, fail, json, ok, send_file, text, Fail, Req, Res};
 use crate::json::{is_string_list, num, obj, same, Obj, J};
 use crate::util::{self, audio_mime_type, extname, file_type, format_of};
-use crate::{cfg, collections, covers, cron, debug, error, feeds, ffmpeg, files, find, html, info, library, p, playback, podcasts, scan, settings, share, socket, tools, upgrade, users, warn};
+use crate::{audio, cfg, collections, covers, cron, debug, error, feeds, ffmpeg, files, find, html, info, library, p, playback, podcasts, scan, settings, share, socket, tools, upgrade, users, warn};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
@@ -472,7 +472,10 @@ pub async fn update_tracks(req: Req) -> Res {
         })
         .collect();
     sorted.sort_by_key(|f| f.i("index"));
-    db().update("books", item.s("mediaId"), obj(json!({ "audioFiles": sorted })))?;
+    // The original leaves the length as it was, which is wrong if files are left out now
+    let duration = audio::duration_of(&sorted);
+    db().update("books", item.s("mediaId"), obj(json!({ "audioFiles": sorted, "duration": num(duration) })))?;
+    crate::upgrade::update_progress_of_book(item.s("mediaId"), duration)?;
     let item = library::load_item(item.s("id"))?.context("The item is gone")?;
     socket::emit_item("item_updated", &item);
     json(library::full_json(&item))
@@ -594,7 +597,7 @@ pub async fn batch_quick_match(req: Req) -> Res {
     }
     let options = match_options(req.body.g("options"));
     let user_id = req.user().id().to_string();
-    tokio::spawn(async move {
+    crate::work::spawn(async move {
         let (mut updated, mut unmatched) = (0, 0);
         for item in &items {
             match find::quick_match(item, &options).await {
@@ -616,7 +619,7 @@ pub async fn batch_scan(req: Req) -> Res {
     if items.is_empty() {
         return code(400);
     }
-    tokio::spawn(async move {
+    crate::work::spawn(async move {
         for item in items {
             if item.b("isFile") {
                 warn!("[LibraryItemController] Re-scanning file library items not yet supported");
@@ -667,7 +670,7 @@ pub async fn replace(req: Req) -> Res {
     if playback::is_playing_now(wanted) {
         return fail(409, "The replacement is being played right now");
     }
-    let _turn = scan::STEP.lock().await;
+    let _turn = crate::work::STEP.lock().await;
     let mut log = scan::ScanLog::new(item.s("relPath"));
     if !upgrade::replace(id, wanted, &mut log)? {
         return fail(400, "Invalid replacement");

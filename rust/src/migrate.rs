@@ -54,6 +54,22 @@ pub fn run(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The computer may have stopped after the old database got its other name, and before the new one got its own
+pub fn finish(path: &str) -> Result<()> {
+    let folder = Path::new(path).parent().context("no folder")?;
+    let new = folder.join("absdatabase.new.sqlite");
+    if Path::new(path).exists() || !new.exists() {
+        return Ok(());
+    }
+    let is_complete = Connection::open_with_flags(&new, OpenFlags::SQLITE_OPEN_READ_ONLY).is_ok_and(|conn| {
+        let works = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)).is_ok_and(|check| check == "ok");
+        works && count(&conn, "SELECT COUNT(*) FROM users").is_ok_and(|n| n > 0)
+    });
+    ensure!(is_complete, "The database \"{path}\" is gone, and \"{}\" is not complete. The database from before is beside it, its name starts with \"absdatabase.v\"", new.display());
+    warn!("[Database] The change to the form of today was not finished the last time. It is finished now");
+    std::fs::rename(&new, path).context("Failed to put the new database in place")
+}
+
 /// Writes everything into a new file. The old file is kept beside it.
 fn rebuild(path: &str, wanted: &[(String, String, String)]) -> Result<()> {
     let folder = Path::new(path).parent().context("no folder")?;
@@ -69,6 +85,8 @@ fn rebuild(path: &str, wanted: &[(String, String, String)]) -> Result<()> {
         let _ = std::fs::remove_file(&new);
         return Err(err.context("The old database was not changed"));
     }
+    // It has to be on the drive completely before the old one goes away
+    std::fs::OpenOptions::new().write(true).open(&new).and_then(|f| f.sync_all()).context("The new database can not be saved")?;
     let old = folder.join(format!("absdatabase.v{}.sqlite", version.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "")));
     std::fs::rename(path, &old).with_context(|| format!("Failed to rename the old database to \"{}\"", old.display()))?;
     if let Err(err) = std::fs::rename(&new, path) {

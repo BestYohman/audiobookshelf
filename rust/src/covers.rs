@@ -19,13 +19,16 @@ pub fn init() -> Result<()> {
 
 pub fn purge_all() -> Result<()> {
     info!("[CacheManager] Purging all cache");
-    files::remove(&metadata_path(&["cache"]));
+    for entry in std::fs::read_dir(metadata_path(&["cache"])).into_iter().flatten().flatten().filter(|e| e.file_name() != "items") {
+        files::remove(&crate::util::posix(&entry.path()));
+    }
+    crate::tools::purge_items();
     init()
 }
 
 pub fn purge_items() -> Result<()> {
     info!("[CacheManager] Purging items cache");
-    files::remove(&metadata_path(&["cache", "items"]));
+    crate::tools::purge_items();
     init()
 }
 

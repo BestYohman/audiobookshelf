@@ -298,10 +298,10 @@ struct Entry {
 }
 
 /// Books or episodes that are asked for in a request. `Err` has what is wrong.
-fn entries(items: &[Value], library_id: &str) -> Result<Result<Vec<Entry>, &'static str>> {
+fn entries(user: &User, items: &[Value], library_id: &str) -> Result<Result<Vec<Entry>, &'static str>> {
     let mut out = vec![];
     for item in items {
-        let found = db().one("SELECT mediaId, mediaType FROM libraryItems WHERE id = ? AND libraryId = ?", p![item.s("libraryItemId"), library_id])?;
+        let found = library::light_items_by_id(&[item.str("libraryItemId")])?.pop().filter(|found| found.s("libraryId") == library_id && user.can_see_item(found));
         let Some(found) = found else { return Ok(Err("Items not found")) };
         let podcast = found.s("mediaType") == "podcast";
         match item.opt("episodeId") {
@@ -367,7 +367,7 @@ pub async fn create_playlist(req: Req) -> Res {
     }
     let none = vec![];
     let Some(items) = (if req.body.b("items") { valid_items(&req.body["items"]) } else { Some(&none) }) else { return fail(400, "Invalid playlist item") };
-    match entries(items, library_id)? {
+    match entries(req.user(), items, library_id)? {
         Ok(entries) => new_playlist(req.user().id(), library_id, &name, &req.body.opt("description").map_or(Value::Null, Value::from), &entries),
         Err(_) => fail(400, "Invalid playlist data. Invalid items"),
     }
@@ -410,7 +410,7 @@ pub async fn update_playlist(req: Req) -> Res {
         db().update("playlists", id, changes)?;
     }
     if let Some(items) = body["items"].as_array().filter(|i| !i.is_empty()) {
-        let Ok(wanted) = entries(items, playlist.s("libraryId"))? else { return fail(400, "Invalid playlist items. Items not found") };
+        let Ok(wanted) = entries(req.user(), items, playlist.s("libraryId"))? else { return fail(400, "Invalid playlist items. Items not found") };
         let mut rows = db().all("SELECT id, mediaItemId FROM playlistMediaItems WHERE playlistId = ? ORDER BY `order`", p![id])?;
         if rows.len() != wanted.len() {
             return fail(400, "Invalid playlist items. Length mismatch");
@@ -438,7 +438,7 @@ pub async fn add_item(req: Req) -> Res {
     if !req.body.b("libraryItemId") {
         return fail(400, "Request body has no libraryItemId");
     }
-    match entries(std::slice::from_ref(&req.body), playlist.s("libraryId"))? {
+    match entries(req.user(), std::slice::from_ref(&req.body), playlist.s("libraryId"))? {
         Err(message) => fail(400, if message == "Items not found" { "Library item not found" } else { message }),
         Ok(entries) if append_entries(playlist.s("id"), &entries)? == 0 => fail(400, "Item already in playlist"),
         Ok(_) => answer_playlist(playlist.s("id"), Some("playlist_updated")),
@@ -486,7 +486,7 @@ pub async fn remove_item(req: Req) -> Res {
 pub async fn add_items(req: Req) -> Res {
     let playlist = playlist_of(&req)?;
     let Some(items) = valid_items(&req.body["items"]).filter(|i| !i.is_empty()) else { return fail(400, "Invalid request body items") };
-    match entries(items, playlist.s("libraryId"))? {
+    match entries(req.user(), items, playlist.s("libraryId"))? {
         Err(message) => fail(400, if message == "Items not found" { "Invalid request body items" } else { message }),
         Ok(entries) => {
             let added = append_entries(playlist.s("id"), &entries)?;

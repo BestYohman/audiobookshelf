@@ -3,7 +3,8 @@
 use crate::cfg::metadata_path;
 use crate::db::db;
 use crate::json::{num, obj, Obj, J};
-use crate::scan::{ScanLog, STEP};
+use crate::scan::ScanLog;
+use crate::work::STEP;
 use crate::util::{basename, format_of, is_same_or_sub_path, AUDIO_TYPES};
 use crate::{covers, error, feeds, files, items, library, p, playback, share, socket};
 use anyhow::Result;
@@ -92,11 +93,14 @@ impl Identity {
     }
 }
 
+fn clean_id(id: &str) -> String {
+    id.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase()
+}
+
 /// If two entries are the same book in two copies. In doubt they are not. Ok and Err have the reason.
 pub fn compare(missing: &Identity, found: &Identity) -> Result<&'static str, &'static str> {
     let names = |list: &[String]| -> Vec<String> { list.iter().map(|n| normalize_name(n)).filter(|n| !n.is_empty()).collect() };
     let common = |a: &[String], b: &[String]| a.iter().any(|x| b.contains(x));
-    let clean_id = |id: &str| id.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase();
     let (missing_asin, found_asin) = (clean_id(&missing.asin), clean_id(&found.asin));
     let same_asin = !missing_asin.is_empty() && missing_asin == found_asin;
     let (missing_full, found_full) = (missing.full_title(), found.full_title());
@@ -207,6 +211,31 @@ struct Available {
     identity: Identity,
 }
 
+/// What two copies of a book have in common: title, title with subtitle, or ASIN
+fn keys_of(book: &Identity) -> Vec<String> {
+    let mut out = vec![format!("t:{}", normalize_title(&book.title)), format!("f:{}", book.full_title())];
+    let asin = clean_id(&book.asin);
+    if !asin.is_empty() {
+        out.push(format!("a:{asin}"));
+    }
+    out
+}
+
+/// Finds the few books that are worth a close look
+#[derive(Default)]
+struct Index(HashMap<String, Vec<usize>>);
+
+impl Index {
+    fn add(&mut self, at: usize, book: &Identity) {
+        for key in keys_of(book) {
+            self.0.entry(key).or_default().push(at);
+        }
+    }
+    fn find(&self, book: &Identity) -> BTreeSet<usize> {
+        keys_of(book).iter().filter_map(|key| self.0.get(key)).flatten().copied().collect()
+    }
+}
+
 /// Books of a library that can be played
 fn available_books(library_id: &str) -> Result<Vec<Available>> {
     let mut rows = db().all(
@@ -249,6 +278,8 @@ pub async fn relink_missing(library: &Obj, log: &mut ScanLog) -> Result<i64> {
     }
     let mut reachable = HashMap::new();
     let mut available = available_books(id)?;
+    let mut index = Index::default();
+    available.iter().enumerate().for_each(|(i, book)| index.add(i, &book.identity));
     let mut count = 0;
     for item in missing {
         let book = &item["media"];
@@ -256,7 +287,7 @@ pub async fn relink_missing(library: &Obj, log: &mut ScanLog) -> Result<i64> {
             continue;
         }
         let identity = Identity::of(book);
-        let mut matches: Vec<(usize, &str)> = available.iter().enumerate().filter_map(|(i, a)| Some((i, compare(&identity, &a.identity).ok()?))).collect();
+        let mut matches: Vec<(usize, &str)> = index.find(&identity).into_iter().filter_map(|i| Some((i, compare(&identity, &available[i].identity).ok()?))).collect();
         if matches.len() > 1 && matches.iter().filter(|(_, why)| *why == "same ASIN").count() == 1 {
             matches.retain(|(_, why)| *why == "same ASIN");
         }
@@ -283,6 +314,7 @@ pub async fn relink_missing(library: &Obj, log: &mut ScanLog) -> Result<i64> {
                 if let Some(updated) = library::load_item(&new_id)? {
                     log.info(format!("Book \"{}\" was replaced ({reason}): \"{}\" => \"{}\"", identity.title, item.s("path"), updated.s("path")));
                     available[at] = Available { item_id: new_id, path: updated.str("path"), identity: Identity::of(&updated["media"]) };
+                    index.add(at, &available[at].identity);
                 }
                 count += 1;
             }

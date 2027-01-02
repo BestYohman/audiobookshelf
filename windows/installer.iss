@@ -142,7 +142,7 @@ begin
   end;
 end;
 
-// Asks the program to close and waits until the server is done with its database
+// Asks the program to close and waits until the server is done. It can take a while if it writes a large book file.
 function CloseProgram(Folder: String): Boolean;
 var
   Window: HWND;
@@ -152,13 +152,22 @@ begin
   if Window <> 0 then
     PostMessage(Window, CloseMessage, 0, 0);
   Result := False;
-  for Attempts := 1 to 90 do
+  for Attempts := 1 to 260 do
   begin
     Result := CanWriteTo(Folder + '\audiobookshelf.exe') and CanWriteTo(Folder + '\AudiobookshelfTray.exe');
     if Result then
       Break;
     Sleep(500);
   end;
+end;
+
+function CopyBeside(Source, Target, Ending: String): Boolean;
+begin
+  Result := True;
+  if FileExists(Source + Ending) then
+    Result := CopyFile(Source + Ending, Target + Ending, False)
+  else
+    DeleteFile(Target + Ending);
 end;
 
 function SaveDatabase: Boolean;
@@ -175,11 +184,8 @@ begin
   if not RegQueryStringValue(HKCU, SettingsKey, 'Fork', Fork) then
     Target := Folder + '\absdatabase-original-' + GetDateTimeString('yyyymmdd-hhnnss', #0, #0) + '.sqlite';
   Result := ForceDirectories(Folder) and CopyFile(Source, Target, False);
-  // Changes that are not in the main file yet
-  if FileExists(Source + '-wal') then
-    Result := Result and CopyFile(Source + '-wal', Target + '-wal', False)
-  else
-    DeleteFile(Target + '-wal');
+  // Changes that are not in the main file yet, or that were cut off and have to be taken back
+  Result := Result and CopyBeside(Source, Target, '-wal') and CopyBeside(Source, Target, '-journal');
   if Result then
     Log('Saved the database to ' + Target);
 end;

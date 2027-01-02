@@ -2,7 +2,7 @@
 use crate::db::{db, now};
 use crate::json::{obj, same, truthy, Obj, J};
 use crate::parse::{self, Ebook};
-use crate::scan::{kind_of, path_of, Changes, ScanItem, ScanLog};
+use crate::scan::{kind_of, path_of, Changes, ScanItem, ScanLog, Sound};
 use crate::util::{basename, format_of, title_ignore_prefix};
 use crate::{audio, cfg, covers, files, find, html, items, library, names, p, settings, socket, upgrade};
 use anyhow::{Context, Result};
@@ -344,11 +344,11 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
     let mut set = Obj::new();
     let mut audio_files = book.arr("audioFiles").to_vec();
     let all_files = loaded.arr("libraryFiles");
-    let sounds: Vec<Value> = all_files.iter().filter(|f| kind_of(f) == "audio").cloned().collect();
 
     // Sound
-    let (removed, modified, added) = (changes.removed_of("audio"), changes.modified_of("audio"), changes.added_of("audio"));
-    let audio_changed = !removed.is_empty() || !modified.is_empty() || !added.is_empty() || sounds.len() != audio_files.len();
+    let sound = Sound::of(changes, &audio_files, all_files);
+    let audio_changed = sound.has_changed();
+    let Sound { removed, modified, added } = sound;
     let (mut replaced, mut chapters_from_audio) = (false, false);
     let used = |files: &[Value]| -> Vec<Value> { files.iter().filter(|f| !f.b("exclude")).cloned().collect() };
     if audio_changed {
@@ -361,8 +361,7 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
         replaced = !removed.is_empty() || !modified.is_empty() || audio_files.is_empty();
         let paths_before: Vec<String> = audio_files.iter().map(|f| path_of(f).to_string()).collect();
         audio_files.retain(|f| !removed.iter().any(|r| path_of(r) == path_of(f) || r["ino"] == f["ino"]));
-        let new_versions: Vec<Value> = modified.iter().map(|(_, new)| new.clone()).collect();
-        for new in audio::examine_all(true, &new_versions, &item.found).await {
+        for new in audio::examine_all(true, &modified, &item.found).await {
             let at = audio_files.iter().position(|f| path_of(f) == path_of(&new)).or_else(|| audio_files.iter().position(|f| f["ino"] == new["ino"]));
             match at {
                 Some(at) => drop(audio::update_examined(&mut audio_files[at], &new)),
@@ -370,8 +369,6 @@ pub async fn rescan(row: &Obj, item: &ScanItem, changes: &Changes, settings: &Va
             }
         }
         audio_files.extend(audio::examine_all(true, &added, &item.found).await);
-        let forgotten: Vec<Value> = sounds.iter().filter(|s| !audio_files.iter().any(|f| f["ino"] == s["ino"])).filter(|s| !added.iter().any(|a| a["ino"] == s["ino"])).cloned().collect();
-        audio_files.extend(audio::examine_all(true, &forgotten, &item.found).await);
         audio::put_in_order(&mut audio_files);
 
         let is_old = |f: &&Value| paths_before.iter().any(|p| p == path_of(f));

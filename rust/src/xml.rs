@@ -57,6 +57,9 @@ impl Node {
     }
 }
 
+/// No real file is nested that deep, and every level needs room on the stack
+const DEEPEST: usize = 200;
+
 /// The outermost node. Mistakes in the file are passed over as far as possible.
 pub fn parse(xml: &str) -> Option<Node> {
     let mut reader = Reader::from_str(xml.trim_start_matches('\u{feff}').trim_start());
@@ -67,6 +70,10 @@ pub fn parse(xml: &str) -> Option<Node> {
     let mut stack = vec![Node::default()];
     loop {
         match reader.read_event() {
+            Ok(Event::Start(_)) if stack.len() > DEEPEST => {
+                crate::debug!("[xml] The file is nested too deep");
+                break;
+            }
             Ok(Event::Start(start)) => stack.push(Node::of(&start)),
             Ok(Event::Empty(start)) => stack.last_mut()?.children.push(Node::of(&start)),
             Ok(Event::End(_)) if stack.len() > 1 => {
@@ -121,6 +128,14 @@ pub fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested() {
+        let root = parse(&"<a>".repeat(1_000_000)).unwrap();
+        let mut count = 0;
+        root.visit(&mut |_| count += 1);
+        assert_eq!(count, DEEPEST);
+    }
 
     #[test]
     fn tree() {

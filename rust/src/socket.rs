@@ -3,6 +3,8 @@ use crate::db::now;
 use crate::json::{to_f64, Obj, J};
 use crate::users::{self, User};
 use crate::{auth, cfg::cfg, debug, error, info, library, log, scan, warn};
+use axum::body::Body;
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use socketioxide::extract::{Data, SocketRef, TryData};
@@ -11,6 +13,7 @@ use socketioxide::SocketIo;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
+use tower::ServiceExt;
 
 struct Client {
     socket: SocketRef,
@@ -247,6 +250,34 @@ pub fn layers() -> (SocketIoLayer, SocketIoLayer) {
         layer
     };
     (build("/socket.io".into()), build(format!("{}/socket.io", if cfg().base.is_empty() { "/-" } else { &cfg().base })))
+}
+
+/// Web pages of other addresses may connect as well, as they still have to log in
+pub async fn with_cors<S, B>(app: S, request: Request<Body>) -> Result<Response<Body>, S::Error>
+where
+    S: tower::Service<Request<Body>, Response = Response<B>>,
+    B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let is_socket = request.uri().path().contains("/socket.io");
+    let any = HeaderValue::from_static("*");
+    if is_socket && request.method() == Method::OPTIONS {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        let headers = response.headers_mut();
+        headers.insert("access-control-allow-origin", any);
+        headers.insert("access-control-allow-methods", HeaderValue::from_static("GET,POST"));
+        headers.insert("vary", HeaderValue::from_static("Access-Control-Request-Headers"));
+        if let Some(wanted) = request.headers().get("access-control-request-headers") {
+            headers.insert("access-control-allow-headers", wanted.clone());
+        }
+        return Ok(response);
+    }
+    let mut response = app.oneshot(request).await?.map(Body::new);
+    if is_socket {
+        response.headers_mut().insert("access-control-allow-origin", any);
+    }
+    Ok(response)
 }
 
 /// Tells every page that the server stops

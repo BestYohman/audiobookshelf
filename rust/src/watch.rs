@@ -91,6 +91,11 @@ pub fn set_downloading(path: &str, is_downloading: bool) {
     }
 }
 
+fn new_task(library_id: &str, library_name: &str) -> Task {
+    let title = tasks::text(format!("Scanning file changes in \"{library_name}\""), "MessageTaskScanningFileChanges", &[library_name]);
+    Task::start("watcher-scan", title, Value::Null, true, json!({ "libraryId": library_id, "libraryName": library_name }), None)
+}
+
 impl State {
     fn is_ignored(&mut self, path: &str) -> bool {
         self.ignored.retain(|(_, until)| until.is_none_or(|t| t > Instant::now()));
@@ -109,8 +114,7 @@ impl State {
         }
         debug!("[Watcher] Modified file in library \"{library_name}\" with relPath \"{rel}\"");
         if self.task.is_none() {
-            let title = tasks::text(format!("Scanning file changes in \"{library_name}\""), "MessageTaskScanningFileChanges", &[library_name]);
-            self.task = Some(Task::start("watcher-scan", title, Value::Null, true, json!({ "libraryId": library_id, "libraryName": library_name }), None));
+            self.task = Some(new_task(library_id, library_name));
         }
         self.paths.insert(path.clone());
         let update = Update { path, rel, folder_id: folder_id.into(), library_id: library_id.into() };
@@ -155,7 +159,7 @@ fn take(folder_id: &str, seen: Seen) {
         }
         Seen::Overflow => {
             warn!("[Watcher] Too many changes at once in \"{root}\". The library \"{library_name}\" is scanned as a whole");
-            tokio::spawn(async move {
+            crate::work::spawn(async move {
                 tokio::time::sleep(QUIET * 3).await;
                 scan::scan_library(&library_id, false).await;
             });
@@ -198,12 +202,18 @@ fn check() -> Option<(Vec<Update>, Task)> {
     if ready.is_empty() {
         return None;
     }
-    let task = state.task.take()?;
+    // The task may have ended with the other files, while this one was still copied
+    let task = state.task.take().unwrap_or_else(|| {
+        let id = &ready[0].update.library_id;
+        let name = state.watched.iter().find(|w| w.library_id == *id).map_or("", |w| w.library_name.as_str());
+        new_task(id, name)
+    });
     Some((ready.into_iter().map(|p| p.update).collect(), task))
 }
 
 /// Watches the folders that should be watched, and no others
 pub fn restart() {
+    let _turn = ONE_AT_A_TIME.lock();
     let Some(sender) = EVENTS.lock().clone() else { return };
     let off = settings::server().b("scannerDisableWatcher");
     let all: Vec<Obj> = if off { vec![] } else { libraries::all().unwrap_or_default() };
@@ -213,22 +223,31 @@ pub fn restart() {
             wanted.push((library.str("id"), library.str("name"), folder.str("id"), posix_str(folder.s("path"))));
         }
     }
-    let mut state = STATE.lock();
-    state.watched.retain(|w| wanted.iter().any(|(library, _, folder, path)| *library == w.library_id && *folder == w.folder_id && *path == w.path));
-    for (library_id, library_name, folder_id, path) in wanted {
-        if let Some(known) = state.watched.iter_mut().find(|w| w.folder_id == folder_id) {
-            known.library_name = library_name;
-            continue;
+    let known: HashSet<String> = {
+        let mut state = STATE.lock();
+        state.watched.retain(|w| wanted.iter().any(|(library, _, folder, path)| *library == w.library_id && *folder == w.folder_id && *path == w.path));
+        for w in state.watched.iter_mut() {
+            w.library_name = wanted.iter().find(|(_, _, folder, _)| *folder == w.folder_id).map(|(_, name, _, _)| name.clone()).unwrap_or_default();
         }
+        state.watched.iter().map(|w| w.folder_id.clone()).collect()
+    };
+    for (library_id, library_name, folder_id, path) in wanted.into_iter().filter(|(_, _, folder, _)| !known.contains(folder)) {
+        STATE.lock().watched.push(Watched { library_id, library_name: library_name.clone(), folder_id: folder_id.clone(), path: path.clone(), running: None });
+        // Without the lock, as a network drive that is gone can take long to say so
         let running = start_one(&folder_id, &path, &sender);
         if running.is_some() {
             info!("[Watcher] Watching \"{path}\" of \"{library_name}\"");
         } else {
             warn!("[Watcher] The folder \"{path}\" of \"{library_name}\" can not be reached. It is watched as soon as it is there");
         }
-        state.watched.push(Watched { library_id, library_name, folder_id, path, running });
+        if let Some(w) = STATE.lock().watched.iter_mut().find(|w| w.folder_id == folder_id) {
+            w.running = running;
+        }
     }
 }
+
+/// Held while watching begins or ends
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn start_one(folder_id: &str, path: &str, sender: &UnboundedSender<(String, Seen)>) -> Option<system::Watcher> {
     let (id, sender) = (folder_id.to_string(), sender.clone());
@@ -237,15 +256,20 @@ fn start_one(folder_id: &str, path: &str, sender: &UnboundedSender<(String, Seen
 
 /// A drive can come and go. When it is back, the library is scanned.
 fn look_after_folders() {
+    let _turn = ONE_AT_A_TIME.lock();
     let Some(sender) = EVENTS.lock().clone() else { return };
     let mut back = vec![];
+    // A network drive that is gone can take long to say so
+    let paths: Vec<String> = STATE.lock().watched.iter().map(|w| w.path.clone()).collect();
+    let reachable: HashSet<String> = paths.into_iter().filter(|p| files::exists(p)).collect();
     {
+        let mut lost = vec![];
         let mut state = STATE.lock();
         for w in state.watched.iter_mut() {
-            let there = files::exists(&w.path);
+            let there = reachable.contains(&w.path);
             if w.running.as_ref().is_some_and(|r| !there || r.has_stopped()) {
                 warn!("[Watcher] The folder \"{}\" can not be reached any more", w.path);
-                w.running = None;
+                lost.push(w.running.take());
             } else if w.running.is_none() && there {
                 w.running = start_one(&w.folder_id, &w.path, &sender);
                 if w.running.is_some() {
@@ -254,11 +278,14 @@ fn look_after_folders() {
                 }
             }
         }
+        // They wait for their end, which needs no lock either
+        drop(state);
+        drop(lost);
     }
     back.sort();
     back.dedup();
     for id in back {
-        tokio::spawn(async move { scan::scan_library(&id, false).await });
+        crate::work::spawn(async move { scan::scan_library(&id, false).await });
     }
 }
 
@@ -269,7 +296,7 @@ pub fn start() {
         info!("[Server] Watcher is disabled");
     }
     restart();
-    tokio::spawn(async move {
+    crate::work::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut minute = Instant::now();
@@ -278,7 +305,7 @@ pub fn start() {
                 Some((folder, seen)) = receiver.recv() => tokio::task::block_in_place(|| take(&folder, seen)),
                 _ = tick.tick() => {
                     if let Some((updates, task)) = tokio::task::block_in_place(check) {
-                        tokio::spawn(scan::files_changed(updates, task));
+                        crate::work::spawn(scan::files_changed(updates, task));
                     }
                     if minute.elapsed() > Duration::from_secs(60) {
                         minute = Instant::now();

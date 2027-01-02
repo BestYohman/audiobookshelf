@@ -375,9 +375,16 @@ fn apply_progress(before: Obj, payload: &Obj) -> Result<Obj> {
         p["extraData"]["progress"] = crate::json::num(progress.clamp(0.0, 1.0));
     }
     for field in ["duration", "currentTime", "isFinished", "hideFromContinueListening", "ebookLocation", "ebookProgress", "finishedAt"] {
-        if payload.contains_key(field) && !skip.contains(&field) {
-            p[field] = payload[field].clone();
-        }
+        let Some(value) = payload.get(field).filter(|_| !skip.contains(&field)) else { continue };
+        p[field] = match field {
+            // What is not a number would lose the position
+            "duration" | "currentTime" | "ebookProgress" => match to_f64(value).filter(|v| v.is_finite()) {
+                Some(number) => crate::json::num(number),
+                None => continue,
+            },
+            "isFinished" | "hideFromContinueListening" => crate::json::truthy(value).into(),
+            _ => value.clone(),
+        };
     }
     let moved = p.f("currentTime") != before.f("currentTime");
     if moved && !payload.b("hideFromContinueListening") {

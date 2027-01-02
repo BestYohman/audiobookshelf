@@ -242,6 +242,10 @@ pub async fn start(req: &Req, item: &Obj, episode_id: Option<&str>) -> Res {
     let begin = progress.filter(|p| !p.b("isFinished")).map_or(0.0, |p| p.f("currentTime"));
     let mut data = new_session(item, Some(user.id()), options.opt("mediaPlayer").unwrap_or("unknown"), device, begin, episode_id);
     let mut tracks = library::tracks(item.s("id"), media, episode_id);
+    if tracks.is_empty() {
+        error!("[PlaybackSessionManager] There is nothing to play in item \"{}\"", item.s("id"));
+        return code(404);
+    }
     let direct = options.b("forceDirectPlay") || (!options.b("forceTranscode") && can_play(&tracks, options.g("supportedMimeTypes")));
     let mut stream = None;
     debug!("[PlaybackSessionManager] \"{}\" starting {} for item \"{}\"", user.name(), if direct { "direct play session" } else { "stream session" }, item.s("id"));
@@ -285,8 +289,12 @@ fn sync(user: &User, id: &str, data: &Value) -> Result<bool> {
         return Ok(false);
     };
     let Some((percent, remaining)) = finish_rules(item.s("libraryId"))? else { return Ok(false) };
+    // Some apps send only how long they have played. The position stays then.
+    let position = to_f64(data.g("currentTime")).filter(|t| t.is_finite());
     let session = change(id, |s| {
-        s.data["currentTime"] = data.g("currentTime").clone();
+        if let Some(position) = position {
+            s.data["currentTime"] = num(position);
+        }
         if let Some(seconds) = to_f64(data.g("timeListened")).filter(|t| *t != 0.0) {
             s.data["timeListening"] = num(s.data.f("timeListening") + seconds);
             s.data["updatedAt"] = now().into();
@@ -296,11 +304,13 @@ fn sync(user: &User, id: &str, data: &Value) -> Result<bool> {
     let duration = session.f("duration");
     let part = if duration > 0.0 { (session.f("currentTime") / duration).clamp(0.0, 1.0) } else { 0.0 };
     let payload = obj(json!({
-        "libraryItemId": item_id, "episodeId": session.g("episodeId"), "duration": if data.b("duration") { data["duration"].clone() } else { num(duration) }, "currentTime": data.g("currentTime"),
+        "libraryItemId": item_id, "episodeId": session.g("episodeId"), "duration": num(to_f64(data.g("duration")).filter(|d| *d > 0.0).unwrap_or(duration)), "currentTime": session.g("currentTime"),
         "progress": num(part), "markAsFinishedPercentComplete": percent, "markAsFinishedTimeRemaining": remaining
     }));
-    if let Ok(progress) = users::save_progress(user, &payload)? {
-        send_progress(user.id(), &progress, &session);
+    if position.is_some() {
+        if let Ok(progress) = users::save_progress(user, &payload)? {
+            send_progress(user.id(), &progress, &session);
+        }
     }
     save(&session)?;
     Ok(true)

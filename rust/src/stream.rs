@@ -75,7 +75,7 @@ impl Stream {
             id: id.into(), user_id: user_id.into(), item_id: item_id.into(), title: title.into(), duration, tracks, state: Mutex::new(state), running: Default::default(),
         });
         files::write_text(&stream.path("output.m3u8"), &playlist(duration))?;
-        tokio::spawn(run(stream.clone()));
+        crate::work::spawn(run(stream.clone()));
         Ok(stream)
     }
 
@@ -200,7 +200,7 @@ impl Stream {
         }
         drop(running);
         info!("Stream Reset New Start Time {}", seconds_to_timestamp(time.max(0.0), false, false));
-        tokio::spawn(run(self.clone()));
+        crate::work::spawn(run(self.clone()));
     }
 
     /// The browser wants a piece that is not there. Returns the time at which the stream begins again, if it does.

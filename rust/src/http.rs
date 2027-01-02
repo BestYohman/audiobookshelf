@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -409,8 +409,8 @@ pub async fn handle(routes: Arc<Routes>, request: axum::http::Request<Body>, rem
         code(200).unwrap_or_default()
     } else {
         let what = format!("{} {path}", request.method());
-        // A problem in one answer must not end the connection
-        let answer = std::panic::AssertUnwindSafe(route(routes, request, remote)).catch_unwind().await;
+        // On its own, so that changes are finished if the browser does not wait for the answer
+        let answer = crate::work::spawn(route(routes, request, remote)).await;
         match answer.unwrap_or_else(|_| fail(500, "Internal Server Error")) {
             Ok(response) => response,
             Err(Fail::Code(n)) => code(n).unwrap_or_default(),

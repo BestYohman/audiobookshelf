@@ -572,8 +572,13 @@ pub async fn search(req: Req) -> Res {
 pub async fn stats(req: Req) -> Res {
     let library = library_of(&req)?;
     let id = library.s("id");
-    let rows = |sql: &str| -> Result<Vec<Value>> { Ok(db().all(sql, p![id])?.into_iter().map(Value::Object).collect()) };
-    let largest = rows("SELECT li.id, coalesce(b.title, p.title) AS title, li.size FROM libraryItems li LEFT JOIN books b ON b.id = li.mediaId LEFT JOIN podcasts p ON p.id = li.mediaId WHERE li.libraryId = ? ORDER BY li.size DESC LIMIT 10")?;
+    // No titles of books that this user may not see
+    let may_see = query::allowed(req.user(), "m");
+    let params = [p![id], may_see.params()].concat();
+    let rows = |sql: String| -> Result<Vec<Value>> { Ok(db().all(&sql, params.clone())?.into_iter().map(Value::Object).collect()) };
+    let of_library = format!("JOIN libraryItems li ON li.mediaId = m.id WHERE li.libraryId = ? AND {}", may_see.sql());
+    let table = if is_podcast(&library) { "podcasts" } else { "books" };
+    let largest = rows(format!("SELECT li.id, m.title, li.size FROM {table} m {of_library} ORDER BY li.size DESC LIMIT 10"))?;
     let genres = query::genres_with_count(&library)?;
     let sums = query::library_stats(&library)?;
     let mut out = json!({
@@ -581,15 +586,13 @@ pub async fn stats(req: Req) -> Res {
         "numAudioTracks": sums["numAudioFiles"]
     });
     if is_podcast(&library) {
-        out["longestItems"] = rows(
-            "SELECT li.id, p.title, (SELECT SUM(pe.audioFile->>'$.duration') FROM podcastEpisodes pe WHERE pe.podcastId = p.id) AS duration FROM podcasts p JOIN libraryItems li ON li.mediaId = p.id \
-             WHERE li.libraryId = ? ORDER BY duration DESC LIMIT 10",
-        )?
-        .into();
+        let duration = "(SELECT SUM(pe.audioFile->>'$.duration') FROM podcastEpisodes pe WHERE pe.podcastId = m.id)";
+        out["longestItems"] = rows(format!("SELECT li.id, m.title, {duration} AS duration FROM podcasts m {of_library} ORDER BY duration DESC LIMIT 10"))?.into();
     } else {
-        out["longestItems"] = rows("SELECT li.id, b.title, b.duration FROM books b JOIN libraryItems li ON li.mediaId = b.id WHERE li.libraryId = ? ORDER BY b.duration DESC LIMIT 10")?.into();
+        let books = if may_see.is_everything() { "1".to_string() } else { format!("ba.bookId IN (SELECT m.id FROM books m WHERE {})", may_see.sql()) };
+        out["longestItems"] = rows(format!("SELECT li.id, m.title, m.duration FROM books m {of_library} ORDER BY m.duration DESC LIMIT 10"))?.into();
         out["totalAuthors"] = db().count("SELECT COUNT(*) FROM authors WHERE libraryId = ?", p![id])?.into();
-        out["authorsWithCount"] = rows("SELECT a.id, a.name, COUNT(*) AS count FROM bookAuthors ba JOIN authors a ON a.id = ba.authorId WHERE a.libraryId = ? GROUP BY a.id ORDER BY count DESC LIMIT 10")?.into();
+        out["authorsWithCount"] = rows(format!("SELECT a.id, a.name, COUNT(*) AS count FROM bookAuthors ba JOIN authors a ON a.id = ba.authorId WHERE a.libraryId = ? AND {books} GROUP BY a.id ORDER BY count DESC LIMIT 10"))?.into();
     }
     json(out)
 }
@@ -684,7 +687,7 @@ pub async fn remove_narrator(req: Req) -> Res {
 pub async fn match_all(req: Req) -> Res {
     req.need_admin()?;
     let library = library_of(&req)?;
-    tokio::spawn(async move { find::match_library(library).await });
+    crate::work::spawn(async move { find::match_library(library).await });
     ok()
 }
 
@@ -692,7 +695,7 @@ pub async fn start_scan(req: Req) -> Res {
     req.need_admin()?;
     let library = library_of(&req)?;
     let force = req.flag("force");
-    tokio::spawn(async move {
+    crate::work::spawn(async move {
         scan::scan_library(library.s("id"), force).await;
         info!("[LibraryController] Scan complete");
     });

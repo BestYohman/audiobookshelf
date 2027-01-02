@@ -8,12 +8,14 @@ use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE};
 
 pub const DEFAULT_PORT: &str = "13378";
 const KEPT_LINES: usize = 2000;
-/// The server needs a moment to save what people are listening to
-const TIME_TO_STOP: u32 = 15_000;
+/// The server needs a moment to save what people are listening to. Only if it writes a large book file it takes longer,
+/// up to 110 seconds.
+const TIME_TO_STOP: u32 = 120_000;
 
 /// The last messages, and how many there were in all
 pub static LINES: Mutex<(VecDeque<String>, u64)> = Mutex::new((VecDeque::new(), 0));
@@ -22,6 +24,7 @@ pub struct Server {
     process: Child,
     /// The server stops when this is closed, so it also stops when this program crashes
     input: Option<ChildStdin>,
+    started: Instant,
 }
 
 pub fn port() -> String {
@@ -110,11 +113,15 @@ impl Server {
             }
             app::server_ended(id, code);
         });
-        Ok(Server { process, input })
+        Ok(Server { process, input, started: Instant::now() })
     }
 
     pub fn id(&self) -> u32 {
         self.process.id()
+    }
+
+    pub fn has_run_for(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// Lets the server finish its work, and waits for it

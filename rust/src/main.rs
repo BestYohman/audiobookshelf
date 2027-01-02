@@ -55,15 +55,21 @@ mod upgrade;
 mod users;
 mod util;
 mod watch;
+mod work;
 mod xml;
+mod zip_out;
 
 use anyhow::{Context, Result};
 use axum::body::Body;
-use axum::extract::connect_info::{ConnectInfo, IntoMakeServiceWithConnectInfo};
-use axum::serve::ListenerExt;
+use axum::http::Request;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 fn main() {
     let cfg = cfg::init();
@@ -99,18 +105,6 @@ async fn run() -> Result<()> {
     feeds::clean_up()?;
     tools::find_programs().await;
 
-    let routes = Arc::new(routes::all());
-    let app = tower::service_fn(move |request: axum::http::Request<Body>| {
-        let routes = routes.clone();
-        async move {
-            let remote = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
-            Ok::<_, std::convert::Infallible>(http::handle(routes, request, remote).await)
-        }
-    });
-    let (for_apps, for_pages) = socket::layers();
-    let app = tower::ServiceBuilder::new().layer(for_apps).layer(for_pages).service(app);
-    let app = axum::Router::new().fallback_service(app);
-
     #[cfg(unix)]
     if let Some(path) = cfg.host.as_ref().and_then(|h| h.strip_prefix("unix/")) {
         use std::os::unix::fs::PermissionsExt;
@@ -118,22 +112,94 @@ async fn run() -> Result<()> {
         let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("Failed to listen on \"{path}\""))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
         info!("Listening on unix socket {path}");
-        start_work();
-        return end(axum::serve(listener, app).with_graceful_shutdown(asked_to_stop()).await).await;
+        return serve(async || listener.accept().await.map(|(stream, _)| (stream, None))).await;
     }
 
     let listener = listen(cfg.host.as_deref(), &cfg.port)?;
     info!("Listening on port :{}", cfg.port);
-    start_work();
-    let app: IntoMakeServiceWithConnectInfo<_, SocketAddr> = app.into_make_service_with_connect_info();
-    let listener = listener.tap_io(|stream| drop(stream.set_nodelay(true)));
-    end(axum::serve(listener, app).with_graceful_shutdown(asked_to_stop()).await).await
+    // Finds out if the other side is gone without a word, such as a phone without a network
+    let alive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15));
+    serve(async || {
+        let (stream, remote) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&alive);
+        Ok((stream, Some(remote)))
+    })
+    .await
 }
 
-/// What goes on besides the answers
-fn start_work() {
+/// Answers until the server is asked to stop
+async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(next: impl AsyncFn() -> std::io::Result<(S, Option<SocketAddr>)>) -> Result<()> {
+    let routes = Arc::new(routes::all());
+    let app = tower::service_fn(move |request: Request<Body>| {
+        let remote = request.extensions().get::<SocketAddr>().copied();
+        let routes = routes.clone();
+        async move { Ok::<_, Infallible>(http::handle(routes, request, remote).await) }
+    });
+    let (for_apps, for_pages) = socket::layers();
+    let app = tower::ServiceBuilder::new().layer(for_apps).layer(for_pages).service(app);
+    // Before anything looks at the books
+    let turn = work::write_turn().await;
+    work::spawn(async move {
+        let changed = tools::finish_work();
+        drop(turn);
+        for id in changed {
+            if let Err(err) = scan::scan_item(&id, None).await {
+                error!("[Tools] {err:#}");
+            }
+        }
+    });
     cron::start();
     watch::start();
+
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let asked = asked_to_stop();
+    tokio::pin!(asked);
+    loop {
+        let (stream, remote) = tokio::select! {
+            next = next() => match next {
+                Ok(connection) => connection,
+                Err(err) => {
+                    // Such as too many open files
+                    debug!("[Server] A connection was not accepted: {err}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            },
+            _ = &mut asked => break,
+        };
+        let (app, mut stopped) = (app.clone(), stopped.clone());
+        let service = hyper::service::service_fn(move |mut request: Request<Incoming>| {
+            if let Some(remote) = remote {
+                request.extensions_mut().insert(remote);
+            }
+            socket::with_cors(app.clone(), request.map(Body::new))
+        });
+        // The time counts while a request begins, and between two requests. Proxies keep connections for about a minute.
+        let connection = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(75)).serve_connection(TokioIo::new(stream), service).with_upgrades();
+        tokio::spawn(async move {
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => {}
+                _ = stopped.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
+    }
+
+    info!("=== Stopping Server ===");
+    let start = Instant::now();
+    drop((stop.send(()), stopped));
+    watch::close();
+    playback::close_all().await;
+    socket::close();
+    work::stop().await;
+    // Open streams must not hold up the end
+    let _ = tokio::time::timeout(Duration::from_secs(5).saturating_sub(start.elapsed()), stop.closed()).await;
+    drop(db::close());
+    Ok(())
 }
 
 fn listen(host: Option<&str>, port: &str) -> Result<tokio::net::TcpListener> {
@@ -185,22 +251,15 @@ async fn asked_to_stop() {
             }
             let _ = tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink())).await;
         };
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = input_closed => {} }
+        // Windows ends this program after the tray program, which closes the input when somebody signs out
+        // SAFETY: two numbers
+        unsafe { windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x200, 0) };
+        let shut_down = async {
+            match tokio::signal::windows::ctrl_shutdown() {
+                Ok(mut signal) => drop(signal.recv().await),
+                Err(_) => std::future::pending().await,
+            }
+        };
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = input_closed => {}, _ = shut_down => {} }
     }
-    info!("=== Stopping Server ===");
-    watch::close();
-    playback::close_all().await;
-    socket::close();
-    // Open streams must not hold up the end
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let _closed = db::close();
-        info!("Server stopped. Exiting.");
-        std::process::exit(0);
-    });
-}
-
-async fn end(result: std::io::Result<()>) -> Result<()> {
-    drop(db::close());
-    Ok(result?)
 }

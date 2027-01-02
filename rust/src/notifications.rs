@@ -45,7 +45,7 @@ pub fn fire(event: &str, data: impl FnOnce() -> Value) {
         queue.busy = true;
     }
     let first = (event.to_string(), data());
-    tokio::spawn(async move {
+    crate::work::spawn(async move {
         let mut next = Some(first);
         while let Some((event, data)) = next {
             send_all(&event, &data, false).await;

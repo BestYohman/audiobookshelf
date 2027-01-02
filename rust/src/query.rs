@@ -616,15 +616,19 @@ fn discover(library_id: &str, user: &User, wanted: &Wanted) -> Result<(Vec<Obj>,
     let mut first_params = may_see.params.clone();
     first_params.extend(p![user.id(), library_id]);
     let firsts = db().texts(&first_books, first_params)?;
-    let from = format!(
-        "FROM {BOOKS} JOIN {ITEMS} ON li.mediaId = b.id AND li.mediaType = 'book' LEFT JOIN mediaProgresses mp ON mp.mediaItemId = b.id AND mp.userId = ? WHERE li.libraryId = ? AND {} \
-         AND (mp.isFinished IS NULL OR mp.isFinished = 0) AND (mp.currentTime IS NULL OR mp.currentTime = 0) \
-         AND (NOT EXISTS (SELECT 1 FROM bookSeries bs WHERE bs.bookId = b.id) OR b.id IN (SELECT value FROM json_each(?)))",
-        may_see.sql()
-    );
+    // The book itself is only needed for what this user may not see
+    let books = if may_see.is_everything() { String::new() } else { format!("JOIN {BOOKS} ON b.id = li.mediaId") };
     params.extend(p![json!(firsts).to_string()]);
-    let count = db().count(&format!("SELECT COUNT(DISTINCT b.id) {from}"), params.clone())?;
-    let ids = db().texts(&format!("SELECT li.id {from} GROUP BY b.id ORDER BY RANDOM() {}", limits(wanted.limit, 0)), params)?;
+    let sql = format!(
+        "SELECT li.id, COUNT(*) OVER () AS total FROM {ITEMS} {books} LEFT JOIN mediaProgresses mp ON mp.mediaItemId = li.mediaId AND mp.userId = ? WHERE li.libraryId = ? AND {} AND li.mediaType = 'book' \
+         AND (mp.isFinished IS NULL OR mp.isFinished = 0) AND (mp.currentTime IS NULL OR mp.currentTime = 0) \
+         AND (NOT EXISTS (SELECT 1 FROM bookSeries bs WHERE bs.bookId = li.mediaId) OR li.mediaId IN (SELECT value FROM json_each(?))) ORDER BY RANDOM() {}",
+        may_see.sql(),
+        limits(wanted.limit, 0)
+    );
+    let rows = db().all(&sql, params)?;
+    let count = rows.first().map_or(0, |row| row.i("total"));
+    let ids: Vec<String> = rows.iter().map(|row| row.str("id")).collect();
     let mut out = vec![];
     for item in library::light_items_by_id(&ids)? {
         let mut json = library::minified(&item);
@@ -657,14 +661,16 @@ pub fn author_with_count(author: &Obj) -> Value {
 /// Authors with "numBooks", the number of their books that this user may see
 pub fn authors(library_id: &str, user: &User, since: Option<String>, need_books: bool, order: &str, limit: i64, offset: i64) -> Result<(Vec<Obj>, i64)> {
     let may_see = allowed(user, "b");
-    let number = format!("(SELECT COUNT(*) FROM bookAuthors ba JOIN {BOOKS} ON b.id = ba.bookId WHERE ba.authorId = a.id AND {})", may_see.sql());
+    let books = if may_see.is_everything() { String::new() } else { format!("JOIN {BOOKS} ON b.id = ba.bookId") };
+    let of_author = format!("FROM bookAuthors ba {books} WHERE ba.authorId = a.id AND {}", may_see.sql());
+    let number = format!("(SELECT COUNT(*) {of_author})");
     let mut w = Where::default();
     w.and("a.libraryId = ?", p![library_id]);
     if let Some(since) = since {
         w.and("a.createdAt >= ?", p![since]);
     }
     if need_books {
-        w.and(format!("EXISTS (SELECT 1 FROM bookAuthors ba JOIN {BOOKS} ON b.id = ba.bookId WHERE ba.authorId = a.id AND {})", may_see.sql()), may_see.params.clone());
+        w.and(format!("EXISTS (SELECT 1 {of_author})"), may_see.params.clone());
     }
     let count = db().count(&format!("SELECT COUNT(*) FROM authors a WHERE {}", w.sql()), w.params.clone())?;
     let mut params = may_see.params;
